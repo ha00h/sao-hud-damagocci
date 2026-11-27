@@ -1,0 +1,10 @@
+# COCO 서브셋 (person, bottle, cup) - prepare_coco_subset.py 자동 생성
+path: /Users/hayoung/Desktop/ToyProject/damagocci/yolo_model/datasets/coco_subset
+train: images/train2017
+val: images/val2017
+
+nc: 3
+names:
+  - person
+  - bottle
+  - cup

@@ -1,0 +1,14 @@
+# 통합 데이터셋 (person, bottle, cup, snack, cocacola, pepsi) - merge_dataset.py 자동 생성
+# 구성: COCO + 브랜드 + 빼빼로(snack) + cola-cup v2(cocacola/cup/pepsi)
+path: /Users/hayoung/Desktop/ToyProject/damagocci/yolo_model/datasets/merged
+train: images/train2017
+val: images/val2017
+
+nc: 6
+names:
+  - person
+  - bottle
+  - cup
+  - snack
+  - cocacola
+  - pepsi

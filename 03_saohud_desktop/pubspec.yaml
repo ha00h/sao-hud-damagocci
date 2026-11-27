@@ -1,0 +1,35 @@
+name: saohud_desktop
+description: "SAO HUD Desktop Application for status tracking and quest management."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.5.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_riverpod: ^2.5.1
+  cupertino_icons: ^1.0.8
+  web_socket_channel: ^3.0.3
+  desktop_multi_window: ^0.3.1
+  window_manager: ^0.5.2
+  shared_preferences: ^2.5.6
+  path_provider: ^2.1.6
+  firebase_core: ^3.8.1
+  cloud_firestore: ^5.6.0
+  url_launcher: ^6.3.3
+  firebase_auth: ^5.7.0
+  http: ^1.2.2
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/images/gui.png
+    - assets/images/guiCustom.png
+    - assets/images/icons.png
+    - assets/sounds/
