@@ -80,6 +80,9 @@ class _HpWindowScreenState extends ConsumerState<HpWindowScreen> {
   String _lastId = '';
   String? _loginError;
 
+  /// 이번 실행에서 HP HUD가 준비된 시각. 복원된 옛 away·리빌 전 soft away를 무시한다.
+  DateTime? _hudReadyAt;
+
   /// HP 바를 놓을 위치. null이면 이미 그 위치에 있다.
   Offset? _pendingHudPosition = _hudInset;
 
@@ -116,7 +119,15 @@ class _HpWindowScreenState extends ConsumerState<HpWindowScreen> {
         await _openPanel(HudWindowKind.fromName(args!['kind'] as String?), offsetFromJson(args));
         return null;
       case 'closed':
-        _openPanels.remove(HudWindowKind.fromName(args!['kind'] as String?));
+        final closed = HudWindowKind.fromName(args!['kind'] as String?);
+        // 심층안은 항상 유지: 닫아도 바로 다시 연다.
+        if (closed == HudWindowKind.deepEye) {
+          if (!_away && ref.read(sessionProvider) != null) {
+            unawaited(_openPanel(HudWindowKind.deepEye, null));
+          }
+          return null;
+        }
+        _openPanels.remove(closed);
         return null;
       case 'perform':
         ref.read(hudControllerProvider).perform(args!['id'] as String);
@@ -257,10 +268,21 @@ class _HpWindowScreenState extends ConsumerState<HpWindowScreen> {
       final size = Size(box.size.width.ceilToDouble(), box.size.height.ceilToDouble());
       await windowManager.setBounds(_screenFrame.topLeft + _hudInset & size);
     }
-    if (mounted) setState(() => _revealing = false);
+    _hudReadyAt = DateTime.now();
+    _revealing = false;
+    await windowManager.show();
+    await windowManager.focus();
+    // 리빌 중에 쌓인 soft away가 있으면 HUD가 뜬 뒤에 확인 UI를 연다.
+    if (ref.read(awayPendingProvider) != null) {
+      await _showAwayPending();
+    } else if (mounted) {
+      setState(() {});
+    }
   }
 
   Future<void> _login(String id) async {
+    // 로그인 전에 쌓인 soft away는 HUD가 뜨자마자 덮어쓰지 않도록 버린다.
+    ref.read(awayPendingProvider.notifier).state = null;
     ref.read(sessionProvider.notifier).state = id;
     final uid = ref.read(firebaseUidProvider);
     final connected = ref.read(socketProvider).isConnected;
@@ -283,6 +305,8 @@ class _HpWindowScreenState extends ConsumerState<HpWindowScreen> {
 
   Future<void> _showAwayPending() async {
     if (_away || ref.read(sessionProvider) == null) return;
+    // 링크 스타트·리빌 중이거나 HUD가 아직 안 뜬 상태에서 soft away가 오면 창이 사라진 것처럼 보인다.
+    if (_revealing || _linkingId != null || _hudReadyAt == null) return;
     await _prepareFullscreenOverlay();
     if (mounted) setState(() {});
   }
@@ -297,6 +321,7 @@ class _HpWindowScreenState extends ConsumerState<HpWindowScreen> {
 
   Future<void> _showAway() async {
     if (_away || ref.read(sessionProvider) == null) return;
+    if (_revealing || _linkingId != null || _hudReadyAt == null) return;
     ref.read(awayPendingProvider.notifier).state = null;
     await _prepareFullscreenOverlay();
     setState(() => _away = true);
@@ -370,6 +395,12 @@ class _HpWindowScreenState extends ConsumerState<HpWindowScreen> {
               hiddenAtLaunch: true,
             ),
           );
+          // 심층안은 로그인 후 HUD와 함께 항상 연다.
+          final frame = await HudScreens.currentScreenFrame();
+          unawaited(_openPanel(
+            HudWindowKind.deepEye,
+            Offset(frame.right - 440, frame.top + 80),
+          ));
         }
     }
   }
@@ -393,7 +424,9 @@ class _HpWindowScreenState extends ConsumerState<HpWindowScreen> {
     ref.listen<List<HudEvent>>(eventLogProvider, (previous, next) {
       if (next.length <= (previous?.length ?? 0)) return;
       final last = next.last;
-      // 로그인 시 복원된 예전 기록으로는 띄우지 않는다.
+      // 로그인 시 복원된 예전 기록·리빌 전 이벤트로는 띄우지 않는다.
+      final readyAt = _hudReadyAt;
+      if (readyAt == null || !last.at.isAfter(readyAt)) return;
       if (DateTime.now().difference(last.at) >= const Duration(minutes: 1)) return;
       if (last.action == HudAction.away) {
         _showAway();
@@ -440,23 +473,35 @@ class _HpWindowScreenState extends ConsumerState<HpWindowScreen> {
     } else if (userId == null) {
       phase = _Phase.login;
       content = LoginCard(initialId: _lastId, error: _loginError, onSubmit: _startLink, onCancel: _quit);
-    } else if (!texturesReady) {
-      phase = _Phase.loading;
-      content = const SizedBox(width: 1, height: 1);
     } else if (_revealing) {
+      // 텍스처 로딩보다 리빌을 우선한다. 로딩 중 1x1로 줄이면 창이 사라진 것처럼 보인다.
       phase = _Phase.linkStart;
       content = SizedBox.fromSize(
-        size: _screenFrame.size,
-        child: LinkStartReveal(
-          onDone: _endReveal,
-          child: Stack(
-            children: [
-              Positioned(
-                left: _hudInset.dx,
-                top: _hudInset.dy,
-                child: KeyedSubtree(key: _revealBarKey, child: SaoHpBar(username: userId)),
-              ),
-            ],
+        size: _screenFrame.size == Size.zero ? const Size(800, 600) : _screenFrame.size,
+        child: texturesReady
+            ? LinkStartReveal(
+                onDone: _endReveal,
+                child: Stack(
+                  children: [
+                    Positioned(
+                      left: _hudInset.dx,
+                      top: _hudInset.dy,
+                      child: KeyedSubtree(key: _revealBarKey, child: SaoHpBar(username: userId)),
+                    ),
+                  ],
+                ),
+              )
+            : const ColoredBox(color: Colors.white),
+      );
+    } else if (!texturesReady) {
+      phase = _Phase.loading;
+      content = const SizedBox(
+        width: 280,
+        height: 72,
+        child: ColoredBox(
+          color: Color(0xCC111111),
+          child: Center(
+            child: SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)),
           ),
         ),
       );

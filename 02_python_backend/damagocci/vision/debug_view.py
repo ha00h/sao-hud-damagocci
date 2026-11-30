@@ -50,18 +50,27 @@ def draw_debug(detector, frame, fps: float, focus_index: int = 0):
         zx_min, zx_max, zy_min = config.TARGET_ZONE
         cv2.rectangle(view, (int(zx_min * w), int(zy_min * h)), (int(zx_max * w), h - 1), (200, 200, 0), 1)
 
+    frame_area = float(w * h) or 1.0
     allowed = _YOLO_FOCUS.get(focus_id)
     for name, conf, (x1, y1, x2, y2) in debug["boxes"]:
         if allowed is not None and name not in allowed:
             continue
+        label = f"{name} {conf:.2f}"
+        if name == "person":
+            area_pct = (x2 - x1) * (y2 - y1) / frame_area * 100.0
+            label = f"{name} {conf:.2f} {area_pct:.0f}%"
         cv2.rectangle(view, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 0), 1)
-        cv2.putText(view, f"{name} {conf:.2f}", (int(x1), int(y1) - 6),
+        cv2.putText(view, label, (int(x1), int(y1) - 6),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
 
     if detector.target_box is not None:
         x1, y1, x2, y2 = (int(v) for v in detector.target_box)
+        area_pct = (x2 - x1) * (y2 - y1) / frame_area * 100.0
         cv2.rectangle(view, (x1, y1), (x2, y2), (0, 255, 255), 3)
-        cv2.putText(view, "TARGET", (x1 + 4, y2 - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+        cv2.putText(
+            view, f"TARGET {area_pct:.0f}% (min {config.TARGET_MIN_AREA * 100:.0f}%)",
+            (x1 + 4, y2 - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2,
+        )
 
     if focus_id == "presence" and detector.sit_shoulder_y is not None:
         base_y = int(detector.sit_shoulder_y * h)
@@ -114,7 +123,7 @@ def _common_lines(detector, fps: float):
     pending_txt = ""
     if pending:
         cand, elapsed, needed = pending
-        pending_txt = f" -> {cand} {elapsed:.1f}/{needed:.0f}s"
+        pending_txt = f" -> {cand} {elapsed:.1f}/{needed:.1f}s"
     return [
         f"FPS {fps:.1f}  clients {len(ws_manager.clients)}",
         f"presence {detector.presence.state or '-'}{pending_txt}",
@@ -126,16 +135,41 @@ def _focus_lines(detector, focus_id: str):
     now = time.time()
     if focus_id == "presence":
         rise, cal = debug["rise"], debug["calibration"]
+        relock = debug.get("sit_relock")
+        rising_th = config.STAND_SHOULDER_RISE * config.STAND_RISING_FRAC
         lines = [
-            f"rise {rise:.3f} (th {config.STAND_SHOULDER_RISE})" if rise is not None else "rise -",
+            (f"rise {rise:.3f} (stand {config.STAND_SHOULDER_RISE:.2f} / "
+             f"rising {rising_th:.2f})") if rise is not None else "rise -",
         ]
+        if debug.get("stand_rising") or detector.stand_rising_latched:
+            held = now - detector.stand_rising_since if detector.stand_rising_latched else 0.0
+            lines.append(f"rising→standup {held:.1f}/{config.STAND_LATCH_HOLD:.0f}s")
+        yaw = debug.get("head_yaw")
+        face = "front" if debug.get("face_frontal") else "turn"
+        lines.append(
+            f"face {face}"
+            + (f" yaw {yaw:+.2f}/{config.SIT_FACE_YAW_MAX:.2f}" if yaw is not None else " yaw -")
+        )
+        if debug.get("resit") is not None:
+            if debug["resit"] < 0:
+                lines.append("resit latched → wait sit_down")
+            else:
+                lines.append(
+                    f"resit {debug['resit']:.1f}/{config.SIT_RESIT_HOLD_SECONDS:.1f}s "
+                    f"(front|sit-height, gap {config.SIT_RESIT_GAP:.1f})"
+                )
         if cal:
             lines.append(
-                f"sit cal {cal[0]:.1f}/{config.SIT_CALIBRATION_SECONDS:.0f}s "
-                f"spread {cal[1]:.3f}/{config.SIT_STABLE_RANGE}"
+                f"sit boot {cal[0]:.1f}/{config.SIT_BOOTSTRAP_SECONDS:.0f}s "
+                f"spread {cal[1]:.3f}"
+            )
+        elif relock and relock[1] is not None:
+            lines.append(
+                f"sit snap {relock[0]:.1f}/{config.SIT_RELOCK_SECONDS:.0f}s "
+                f"spread {relock[1]:.3f}/{config.SIT_STABLE_RANGE}"
             )
         else:
-            lines.append("sit cal -")
+            lines.append("sit snap -")
         if debug.get("stand_blocked"):
             lines.append("arms_up -> stand blocked")
         elif debug.get("arms_up"):
@@ -208,20 +242,29 @@ def _focus_lines(detector, focus_id: str):
         ]
 
     if focus_id == "drink_water":
-        hold = f"hold {debug['drink_held']:.1f}/{config.DRINK_HOLD_SECONDS:.1f}s"
+        between = "between" if debug.get("drink_holding") else "—"
+        hold = f"arm {debug['drink_held']:.1f}/{config.INGEST_ARM_SECONDS:.1f}s"
         armed = "armed" if debug.get("drink_armed") else "—"
-        cup = "cup@mouth" if debug.get("drink_cup_at_mouth") else "cup far"
+        cup = "box@mouth" if debug.get("drink_cup_at_mouth") else "box far"
         sip = "sip" if debug.get("drink_sipping") else "—"
         brand = debug.get("drink_brand") or "—"
-        return [hold, armed, cup, sip, f"brand {brand}"]
+        return [between, hold, armed, cup, sip, f"brand {brand}"]
 
     if focus_id == "eat_snack":
-        return [
-            f"pending={debug['snack_pending']} chewing={debug['snack_chewing']} "
-            f"food={debug.get('snack_food_seen', False)}",
-            f"hand cover {detector.snack_cover.held(now):.1f}s "
+        between = "between" if debug.get("snack_holding") else "—"
+        hold = f"arm {debug.get('snack_held', 0):.1f}/{config.INGEST_ARM_SECONDS:.1f}s"
+        armed = "armed" if debug.get("snack_armed") else "—"
+        box = "box@mouth" if debug.get("snack_box_at_mouth") else "box far"
+        hand = detector.snack_hand
+        hand_line = (
+            f"hand@mouth {hand.held(now):.1f}s "
             f"({config.SNACK_HAND_MIN_SECONDS}~{config.SNACK_HAND_MAX_SECONDS})"
-            if detector.snack_cover.start is not None else "hand cover -",
+            if hand.start is not None
+            else ("hand@mouth" if debug.get("snack_hand_at_mouth") else "hand -")
+        )
+        return [
+            between, hold, armed, box, hand_line,
+            f"pending={debug['snack_pending']} chewing={debug['snack_chewing']}",
         ]
 
     return []
@@ -249,16 +292,26 @@ def _live_lines(detector):
         live.append(f"cover {detector.mouth_cover.held(now):.1f}s")
     elif debug.get("yawn_covering"):
         live.append("cover face")
-    if debug.get("drink_holding") or debug["drink_held"] >= 0.1:
+    if debug.get("drink_armed"):
+        live.append("drink armed")
+    elif debug.get("drink_holding") or debug["drink_held"] >= 0.1:
         brand = debug.get("drink_brand")
-        tag = f"hold {debug['drink_held']:.1f}s"
+        tag = f"drink {debug['drink_held']:.1f}s"
         if brand:
             tag += f"/{brand}"
         live.append(tag)
     if debug.get("drink_cup_at_mouth"):
-        live.append("cup@mouth")
+        live.append("box@mouth")
     if debug.get("drink_sipping"):
         live.append("sip")
+    if debug.get("snack_armed"):
+        live.append("snack armed")
+    elif debug.get("snack_holding") or debug.get("snack_held", 0) >= 0.1:
+        live.append(f"snack {debug.get('snack_held', 0):.1f}s")
+    if debug.get("snack_box_at_mouth"):
+        live.append("snack@mouth")
+    if detector.snack_hand.start is not None:
+        live.append(f"hand@mouth {detector.snack_hand.held(now):.1f}s")
     if debug.get("mouth_frozen"):
         live.append("mouth⚡")
     if debug["snack_pending"] or debug["snack_chewing"]:

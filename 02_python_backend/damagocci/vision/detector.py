@@ -4,6 +4,7 @@ import math
 import os
 import time
 from collections import deque
+from datetime import datetime
 import cv2
 import torch
 import mediapipe as mp
@@ -17,7 +18,8 @@ from damagocci.stage import stage
 from damagocci.vision.debug_view import DebugWindow, draw_debug
 from damagocci.vision.motion import (
     ChewDetector, CoverEpisode, HoldTimer, MouthAnchor, NodDetector, SwingCounter,
-    head_pitch_degrees, head_yaw_ratio, line_tilt_degrees, point_to_box_dist, torso_yaw_degrees,
+    box_covers_point, head_pitch_degrees, head_yaw_ratio, line_tilt_degrees,
+    point_to_box_dist, segment_hits_box, torso_yaw_degrees,
 )
 from damagocci.vision.presence import (
     ABSENT,
@@ -105,24 +107,43 @@ class VisionDetector:
             config.PRESENCE_CONFIRM_SECONDS,
             config.PRESENCE_AWAY_FROM_SITTING_SECONDS,
             config.AWAY_PROMPT_SECONDS,
+            config.STAND_CONFIRM_SECONDS,
+            config.SIT_CONFIRM_SECONDS,
         )
+        self.stand_rising_latched = False  # standup 확정 전 rising만 유지 (확정 후 유실→away)
+        self.stand_rising_since = 0.0
+        self._prev_shoulder_y = None
+        self.shoulder_stable_samples = deque()  # 어깨 안정 → 앉음 재잠금
+        self.resit_hold = HoldTimer()         # standing→sitting: 어깨+정면/앉은높이
+        self.resit_gap_until = 0.0
+        self.resit_latched = False            # 재앉기 성공 후 presence 확정까지 SITTING 고정
         self.arms_hold = HoldTimer()
         self.arms_up_latched = False       # 양팔 up 도달 후 팔꿈치 유실 시에도 up 유지
         self.yawn_hold = HoldTimer()
-        self.drink_hold = HoldTimer()       # 음료를 손에 든 시간
-        self.drink_sip = HoldTimer()        # 컵이 입 근처에 있는 시간
-        self.drink_hold_until = 0.0         # hold 끊긴 뒤 grace 만료 시각
-        self.drink_sip_gap_until = 0.0      # sip 조건 끊김 허용 만료 시각
-        self.drink_armed = False            # DRINK_HOLD_SECONDS 이상 든 뒤에만 sip 가능
-        self.drink_brand = None             # hold 중 sticky YOLO 클래스 (bottle/cup/cocacola/pepsi)
+        # 섭취: 손–입 선분∩박스 → armed / 박스가 입 가림 → 확정 (스낵은 씹기도)
+        self.drink_arm = HoldTimer()
+        self.drink_mouth = HoldTimer()
+        self.drink_arm_until = 0.0
+        self.drink_mouth_gap_until = 0.0
+        self.drink_armed = False
+        self.drink_brand = None
+        self.snack_arm = HoldTimer()
+        self.snack_mouth = HoldTimer()
+        self.snack_arm_until = 0.0
+        self.snack_mouth_gap_until = 0.0
+        self.snack_armed = False
+        self.snack_chew = ChewDetector(
+            config.SNACK_JAW_ON, config.SNACK_JAW_OFF, config.SNACK_CHEW_PULSES, config.SNACK_CHEW_WINDOW
+        )
+        # YOLO snack 미탐 보완: 손→입(짧게) 후 손 떼면 씹기 대기
+        self.snack_hand = CoverEpisode(
+            config.SNACK_HAND_MIN_SECONDS, config.SNACK_HAND_MAX_SECONDS, 0.0
+        )
+        self.snack_pending = False         # 손→입 또는 박스 armed 직후 씹기 대기
+        self.snack_since = 0.0
         self.mouth_anchor = MouthAnchor(
             config.MOUTH_ANCHOR_ALPHA, config.MOUTH_ANCHOR_MOVE, config.MOUTH_ANCHOR_FREEZE
         )
-        self.snack_chew = ChewDetector(config.SNACK_JAW_ON, config.SNACK_JAW_OFF, config.SNACK_CHEW_PULSES, config.SNACK_CHEW_WINDOW)
-        self.snack_cover = CoverEpisode(config.SNACK_HAND_MIN_SECONDS, config.SNACK_HAND_MAX_SECONDS, 0.0)
-        self.snack_pending = False         # 손-입 접근이 끝난 뒤 씹기를 기다리는 상태
-        self.snack_since = 0.0             # 그 대기 시작 시각 (SNACK_CHEW_WINDOW 초과하면 취소)
-        self.snack_food_seen = False       # 접근 중 손 근처에 YOLO 음식이 보였는지 (씹기 대기 없이 바로 확정)
         self.yawn_sent = False
         self.last_yawn_time = 0.0
         self.mouth_cover = CoverEpisode(
@@ -145,6 +166,7 @@ class VisionDetector:
             "shoulder_y": None,
             "rise": None,
             "calibration": None,
+            "sit_relock": None,
             "jaw_open": None,
             "yawn_held": 0.0,
             "drink_held": 0.0,
@@ -153,6 +175,12 @@ class VisionDetector:
             "drink_armed": False,
             "drink_cup_at_mouth": False,
             "drink_brand": None,
+            "snack_held": 0.0,
+            "snack_holding": False,
+            "snack_armed": False,
+            "snack_box_at_mouth": False,
+            "snack_hand_at_mouth": False,
+            "snack_sipping": False,
             "yawn_covering": False,
             "mouth_frozen": False,
             "snack_chewing": False,
@@ -163,6 +191,9 @@ class VisionDetector:
             "arms_up": False,
             "arms_up_latched": False,
             "stand_blocked": False,
+            "stand_rising": False,
+            "face_frontal": False,
+            "resit": None,
             "landmark_hold": False,
             "waist_blocked_by_head": False,
             "mouth_center": None,
@@ -170,7 +201,6 @@ class VisionDetector:
             "mouth_points": None,
             "pose_points": None,
             "pose_named": None,
-            "snack_food_seen": False,
             "last_event": None,
             "last_event_time": 0.0,
             "recent_events": [],  # [(event, timestamp), ...] 최근 몇 개
@@ -215,17 +245,18 @@ class VisionDetector:
     # ---------------------------------------------------------------------
     # [완료] 상태 전이 (경로 A)
     #
-    # 1. 일어서기 "stand_up"  /  2. 앉기 "sit_down"
-    #   - 어깨 중심 y 가 앉은 기준선보다 STAND_SHOULDER_RISE 이상 올라가면 standing.
-    #   - 기준선: 처음 실행·away 이후 어깨 높이가 SIT_CALIBRATION_SECONDS 동안 안정되면 확정
-    #             (그 전까지 상태는 PRESENT = 자세 모름), 앉아 있는 동안 EMA 로 천천히 보정.
-    #   - 알려진 한계: 서서 가만히 있다가 시작하면 서 있는 자세를 기준선으로 잡음 (보류).
+    # 1–2. sit_down / stand_up / away  (경로 A)
+    #   sitting ──상승──► standing ──유실──► away ──복귀──► sitting(bootstrap)
+    #      ▲               │
+    #      │    재앉기: 어깨 보임 + 얼굴 정면(짧게) 또는 어깨 안정 N초
+    #      │              → sit_down + 기준선 스냅 (허리 펴 앉기 OK)
+    #      └───────────────┘
+    #   - standup 확정 후 유실: sit_down 내지 않고 away
+    #   - standing 중 기준선 EMA 안 함
     #
-    # 11. 자리 비움 "away_pending" → (확인/타임아웃) "away" / 복귀 "return"
-    #   - YOLO person 미검출이어도 Face/Pose 가 PRESENCE_LANDMARK_HOLD 안에 보이면 target 유지(away 보류).
-    #   - standing→absent: PRESENCE_CONFIRM_SECONDS / sitting→absent: PRESENCE_AWAY_FROM_SITTING_SECONDS.
-    #   - absent 확정 직후 AWAY_PROMPT_SECONDS 동안 soft 대기(away_pending). 취소·복귀면 away 안 냄.
-    #   - 다시 검출 → return. 앉은 채 복귀하면 기준선 재확정 후 sit_down 이 이어서 나감.
+    # 11. away_pending → away / return+sit_down
+    #   - standing→absent: PRESENCE_CONFIRM / sitting→absent: AWAY_FROM_SITTING
+    #   - soft 대기 후 away. 복귀 시 기준선 리셋 → sit_down.
     #
     # ---------------------------------------------------------------------
     # [완료] 스트레칭 (경로 B, motion.py)
@@ -262,15 +293,19 @@ class VisionDetector:
     #   - 한계: 눈을 안 찡그린 가린 하품·입 가린 기침은 오탐/미탐 가능.
     #
     # ---------------------------------------------------------------------
-    # [완료] 물 섭취 (경로 B)
+    # [완료] 음료·간식 섭취 (경로 B) — YOLO 박스 기하 (손↔입 거리 미사용)
     #
-    # 9. 음료 섭취 drink_water / drink_cocacola / drink_pepsi  - 한 번의 마심당 1번
-    #   - Stage1: 손↔음료 ≤ 어깨×DRINK_CUP 가 DRINK_HOLD_SECONDS 이상 → drink_armed
-    #   - Stage2: armed + 손↔입·입↔음료 모두 ≤ 프레임높이×DRINK_HAND_MOUTH_FRAC → sip
-    #     턱 괴기(손만 입) + 책상 컵(가짜 hold) 조합 차단.
-    #     브랜드: 입 근처 박스 > 손 근처 > sticky. drink_* 는 run_loop 공통 쿨다운 슬롯.
-    #   - 판정은 Pose 프레임에서 하고, YOLO 박스는 최근 실행 결과(self.debug["boxes"])를 재사용.
-    #   - 한계: 입에 올린 컵을 YOLO 가 놓치면(가림·작기·투명) sip 안 됨. 책상 컵+빨대만은 미탐.
+    # 9. 음료 drink_water / drink_cocacola / drink_pepsi  - 한 번의 마심당 1번
+    #   - Stage1: 손–입 선분과 음료 박스가 교차(INGEST_ARM_SECONDS) → drink_armed + brand sticky
+    #   - Stage2: armed 중 음료 박스가 입을 가림(INGEST_MOUTH_SECONDS) → drink_*
+    #   - drink_* 는 run_loop 공통 쿨다운 슬롯. YOLO 박스는 최근 self.debug["boxes"] 재사용.
+    #   - 한계: 입에 올린 컵을 YOLO 가 놓치면 sip 안 됨.
+    #
+    # 10. 간식 "eat_snack"  - 1회당 최대 1번 (쿨다운 COOLDOWN_SECONDS)
+    #   - (A) YOLO: 손–입 선분∩snack → armed / 입이 snack 박스로 가림 → 확정
+    #   - (B) 손→입: 손↔입 ≤ 어깨×HAND_MOUTH 를 SNACK_HAND_MIN~MAX 유지 후 손 뗌
+    #         → 씹기 창 시작. 창 안 SNACK_CHEW_* 펄스 → eat_snack (YOLO snack 없어도 OK)
+    #   - 음료 armed면 손→입·yawn cover block.
     #
     # ---------------------------------------------------------------------
     # [완료] 졸음 (경로 B)
@@ -283,20 +318,6 @@ class VisionDetector:
     #     기준선보다 NOD_DROP_DEGREES 이상 숙이고, NOD_RETURN_SECONDS 안에 다시 들면 1회.
     #   - 일반 깜빡임(짧음), 키보드 내려다보기(숙인 뒤 눈이 감겨 보임 + 계속 숙이고 있음)와 구분.
     #   - 한계: 고개를 거의 안 움직이고 조는 경우는 놓침.
-    #
-    # ---------------------------------------------------------------------
-    # [완료] 간식 섭취 (경로 B)
-    #
-    # 10. 간식 섭취 "eat_snack"  - 손-입 접근 1번당 1번 (쿨다운 COOLDOWN_SECONDS)
-    #   - 증거 1: 손이 입 근처에 SNACK_HAND_MIN~MAX_SECONDS 머물다 떨어짐 (motion.CoverEpisode, 눈 찡그림 불필요).
-    #   - 증거 2: 접근이 끝난 뒤 SNACK_CHEW_WINDOW 안에 씹기 펄스(jawOpen SNACK_JAW_ON 이상 상승 →
-    #     SNACK_JAW_OFF 미만 하강)가 SNACK_CHEW_PULSES 회 이상 모임 (motion.ChewDetector).
-    #     하품 기준(0.5 이상 1.5초 유지)에는 못 미치는 작은 진동이라 하품과 충돌하지 않음.
-    #   - 지름길: 접근 중 YOLO 음식 클래스가 손 근처에 있으면 씹기를 기다리지 않고 바로 확정.
-    #     (과자 봉지류는 COCO 에 없어서 놓칠 수 있음 → 씹기 경로가 기본. 음식 전용 모델은 추후 교체)
-    #   - 같은 씹기 세션 재전송 방지: 마지막 전송 뒤 새 손-입 접근이 있어야 다시 셈.
-    #   - 컵/병이 입 근처에 있으면 물 마시기로 보고 제외.
-    #   - 한계: 입을 잠깐 가렸다 떼는 동작 + 대화 중 턱 움직임이 겹치면 오검출 가능.
     # =====================================================================
     def _select_target(self, persons, w: int, h: int):
         def area_ok(box):
@@ -346,123 +367,292 @@ class VisionDetector:
         x3, y3 = min(w, int(x2 + pad_x)), min(h, int(y2 + pad_y))
         return frame[y0:y3, x0:x3], (x0, y0, x3 - x0, y3 - y0)
 
-    def _classify_posture(self, points, visibility, *, block_standing: bool = False):
-        """points/visibility: Pose 랜드마크 인덱스 → 전체 프레임 기준 (x, y) / visibility.
+    def _latch_stand_rising(self, now: float):
+        if not self.stand_rising_latched:
+            self.stand_rising_latched = True
+            self.stand_rising_since = now
+        self.shoulder_stable_samples.clear()
+        self.debug["stand_rising"] = True
 
-        block_standing: 팔 들기 등으로 어깨가 위로 밀릴 때 STANDING 전이를 막고 sit baseline EMA 도 멈춘다.
-        """
+    def _clear_stand_rising(self):
+        self.stand_rising_latched = False
+        self.stand_rising_since = 0.0
+        self.debug["stand_rising"] = False
+
+    def _stand_rising_active(self, now: float) -> bool:
+        """standup 확정 전 rising만. 확정 후에는 False → 유실 시 away."""
+        if not self.stand_rising_latched:
+            return False
+        if self.presence.state == STANDING:
+            self._clear_stand_rising()
+            return False
+        if now - self.stand_rising_since > config.STAND_LATCH_HOLD:
+            self._clear_stand_rising()
+            return False
+        return True
+
+    def _push_shoulder_sample(self, shoulder_y: float, now: float):
+        """긴 relock 윈도우만큼 샘플 유지. 짧은 adjust 판정은 같은 버퍼에서 슬라이스."""
+        samples = self.shoulder_stable_samples
+        samples.append((now, shoulder_y))
+        while samples and now - samples[0][0] > config.SIT_RELOCK_SECONDS:
+            samples.popleft()
+        return samples
+
+    def _shoulders_stable(
+        self,
+        shoulder_y: float,
+        now: float,
+        *,
+        window: float | None = None,
+        push: bool = True,
+    ):
+        """(안정 여부, elapsed, spread). 안정이면 기준선으로 쓸 median도 함께."""
+        win = window if window is not None else config.SIT_RELOCK_SECONDS
+        if push:
+            self._push_shoulder_sample(shoulder_y, now)
+        recent = [(t, y) for t, y in self.shoulder_stable_samples if now - t <= win]
+        min_n = 3 if win <= config.SIT_ADJUST_SECONDS else config.SIT_CALIBRATION_MIN_SAMPLES
+        if len(recent) < min_n:
+            if window is None:
+                self.debug["sit_relock"] = (0.0, None)
+            return False, 0.0, None, None
+        elapsed = now - recent[0][0]
+        values = [y for _, y in recent]
+        spread = max(values) - min(values)
+        if window is None:
+            self.debug["sit_relock"] = (elapsed, spread)
+        if elapsed < win * 0.9 or spread > config.SIT_STABLE_RANGE:
+            return False, elapsed, spread, None
+        return True, elapsed, spread, sorted(values)[len(values) // 2]
+
+    def _snap_sit_baseline(self, shoulder_y: float, *, latch_resit: bool = False):
+        self.sit_shoulder_y = shoulder_y
+        self.shoulder_stable_samples.clear()
+        self.resit_hold.update(False, self._clock())
+        self.resit_gap_until = 0.0
+        if latch_resit:
+            self.resit_latched = True
+        self._clear_stand_rising()
+
+    def _clear_resit_latch(self):
+        self.resit_latched = False
+        self.resit_gap_until = 0.0
+        self.resit_hold.update(False, self._clock())
+
+    def _face_frontal(self, now: float) -> bool:
+        """최근 Face 의 head_yaw 가 작으면 카메라 정면."""
+        yaw = self.debug.get("head_yaw")
+        if yaw is None or self.face_last_seen <= 0:
+            return False
+        if now - self.face_last_seen > config.SIT_FACE_FRESH_SECONDS:
+            return False
+        return abs(yaw) <= config.SIT_FACE_YAW_MAX
+
+    def _bootstrap_sitting(self, shoulder_y: float):
+        """첫 등장·away 복귀: 짧게 보이면 앉음 + 기준선."""
+        now = self._clock()
+        samples = self.calibration_samples
+        samples.append((now, shoulder_y))
+        while samples and now - samples[0][0] > config.SIT_BOOTSTRAP_SECONDS:
+            samples.popleft()
+        values = [y for _, y in samples]
+        elapsed = now - samples[0][0] if samples else 0.0
+        spread = (max(values) - min(values)) if values else 0.0
+        self.debug["calibration"] = (elapsed, spread)
+        if elapsed >= config.SIT_BOOTSTRAP_SECONDS * 0.8 and len(samples) >= 3:
+            self._snap_sit_baseline(sorted(values)[len(values) // 2])
+            self.calibration_samples.clear()
+            self.debug["calibration"] = None
+            return SITTING
+        return None
+
+    def _classify_posture(self, points, visibility, *, block_standing: bool = False):
+        """sit/stand 관측값. presence 확정은 PresenceTracker 가 담당."""
+        now = self._clock()
         if min(visibility[POSE_LEFT_SHOULDER], visibility[POSE_RIGHT_SHOULDER]) < 0.5:
+            self.shoulder_stable_samples.clear()
+            # latch 중이면 어깨 잠깐 유실돼도 SITTING 유지 (presence 타이머 리셋 방지)
+            if self.resit_latched and self.presence.state == STANDING:
+                self.debug["resit"] = -1.0
+                return SITTING
+            # 짧은 유실은 gap 으로 버티고, gap 끝난 뒤에만 resit 리셋
+            if now >= self.resit_gap_until:
+                self.resit_hold.update(False, now)
+                self.debug["resit"] = None
+            else:
+                held = self.resit_hold.update(True, now)
+                self.debug["resit"] = held
             return None
 
         shoulder_y = (points[POSE_LEFT_SHOULDER][1] + points[POSE_RIGHT_SHOULDER][1]) / 2
         self.debug["shoulder_y"] = shoulder_y
+        self.debug["stand_blocked"] = False
+        face_ok = self._face_frontal(now)
+        self.debug["face_frontal"] = face_ok
 
+        # --- 1) 기준선 없음: 앉음으로 시작 ---
         if self.sit_shoulder_y is None:
-            self.debug["stand_blocked"] = False
-            return self._calibrate_sitting(shoulder_y)
+            self._prev_shoulder_y = shoulder_y
+            self.debug["rise"] = None
+            self.debug["stand_rising"] = False
+            self.debug["resit"] = None
+            return self._bootstrap_sitting(shoulder_y)
 
         baseline = self.sit_shoulder_y
         rise = baseline - shoulder_y
+        rising_th = config.STAND_SHOULDER_RISE * config.STAND_RISING_FRAC
         would_stand = rise >= config.STAND_SHOULDER_RISE
-        if block_standing and would_stand:
-            posture = SITTING
-            self.debug["stand_blocked"] = True
-        else:
-            posture = STANDING if would_stand else SITTING
-            self.debug["stand_blocked"] = False
+        rising = rise >= rising_th
+        if self._prev_shoulder_y is not None and (self._prev_shoulder_y - shoulder_y) >= rising_th:
+            rising = True
+        self._prev_shoulder_y = shoulder_y
+        self.debug["rise"] = rise
 
-        if posture == SITTING and self.presence.state == SITTING and not block_standing:
-            # 팔 들기 중에는 변형된 어깨 높이를 앉은 자세로 학습하지 않게 멈춘다
+        state = self.presence.state
+        stable, _, _, median_y = self._shoulders_stable(shoulder_y, now)
+        at_sit_height = rise < rising_th  # 이미 앉은 높이 (화면 rise≈0)
+
+        # 재앉기 latch: presence 가 SITTING 확정될 때까지 SITTING 관측 유지
+        if self.resit_latched and state == STANDING and not (would_stand or rising):
+            self.debug["resit"] = -1.0  # latched
+            self.debug["stand_rising"] = False
+            if not block_standing:
+                alpha = config.SIT_BASELINE_ALPHA
+                self.sit_shoulder_y = (1 - alpha) * baseline + alpha * shoulder_y
+            return SITTING
+        if would_stand or rising:
+            self._clear_resit_latch()
+
+        # --- 2a) standup 후 재앉기: 어깨 + (정면 또는 앉은 높이) ---
+        resit_raw = (
+            not block_standing
+            and state == STANDING
+            and (face_ok or at_sit_height)
+        )
+        if resit_raw:
+            self.resit_gap_until = now + config.SIT_RESIT_GAP
+        resit_active = resit_raw or (state == STANDING and now < self.resit_gap_until)
+        resit_t = self.resit_hold.update(resit_active, now)
+        self.debug["resit"] = resit_t if resit_active or resit_t > 0 else None
+        if resit_active and resit_t >= config.SIT_RESIT_HOLD_SECONDS:
+            self._snap_sit_baseline(shoulder_y, latch_resit=True)
+            self.debug["rise"] = 0.0
+            self.debug["stand_rising"] = False
+            return SITTING
+
+        # --- 2b) sitting 중 어깨 안정 → 기준선 스냅 (허리 펴기 포함)
+        #     standing 중엔 금지: 서 있는 채 안정돼도 sit_down 타이머가 돌지 않게
+        if state != STANDING and not block_standing and stable and median_y is not None:
+            self._snap_sit_baseline(median_y)
+            self.debug["rise"] = 0.0
+            self.debug["stand_rising"] = False
+            return SITTING
+
+        # sitting 중 상승 직후 짧은 안정 → 허리/자세 보정 (standup 확정 레이스 방지)
+        if state in (SITTING, None, PRESENT) and not block_standing and (would_stand or rising):
+            adj_ok, _, _, adj_med = self._shoulders_stable(
+                shoulder_y, now, window=config.SIT_ADJUST_SECONDS, push=False
+            )
+            if adj_ok and adj_med is not None:
+                self._snap_sit_baseline(adj_med)
+                self.debug["rise"] = 0.0
+                self.debug["stand_rising"] = False
+                return SITTING
+
+        # --- 3) sitting → 상승하면 standing ---
+        if state in (SITTING, None, PRESENT) or self._stand_rising_active(now):
+            if block_standing and (would_stand or rising):
+                self.debug["stand_blocked"] = True
+                posture = SITTING
+            elif would_stand or rising or self._stand_rising_active(now):
+                if would_stand or rising:
+                    self._latch_stand_rising(now)
+                # 앉은 채 어깨만 올라간 직후(허리 펴기): grace 동안은 sitting 유지
+                rising_age = now - self.stand_rising_since if self.stand_rising_latched else 0.0
+                if (
+                    state in (SITTING, None, PRESENT)
+                    and rising_age < config.STAND_FROM_SIT_GRACE
+                ):
+                    posture = SITTING
+                else:
+                    posture = STANDING
+            else:
+                posture = SITTING
+        elif state == STANDING:
+            posture = STANDING
+        else:
+            posture = SITTING
+
+        if posture == SITTING and not block_standing:
             alpha = config.SIT_BASELINE_ALPHA
             self.sit_shoulder_y = (1 - alpha) * baseline + alpha * shoulder_y
 
-        self.debug["rise"] = rise
+        self.debug["stand_rising"] = self.stand_rising_latched
         return posture
-
-    def _calibrate_sitting(self, shoulder_y: float):
-        """어깨 높이가 SIT_CALIBRATION_SECONDS 동안 거의 안 변하면 앉은 기준선으로 확정하고 SITTING, 아니면 None."""
-        now = self._clock()
-        samples = self.calibration_samples
-        samples.append((now, shoulder_y))
-        while samples and now - samples[0][0] > config.SIT_CALIBRATION_SECONDS:
-            samples.popleft()
-
-        values = [y for _, y in samples]
-        spread = max(values) - min(values)
-        if spread > config.SIT_STABLE_RANGE:
-            # 크게 움직였으면 그 이전 표본은 버리고 다시 잰다
-            while samples and abs(samples[0][1] - shoulder_y) > config.SIT_STABLE_RANGE:
-                samples.popleft()
-            values = [y for _, y in samples]
-            spread = max(values) - min(values)
-
-        elapsed = now - samples[0][0]
-        self.debug["calibration"] = (elapsed, spread)
-        if elapsed >= config.SIT_CALIBRATION_SECONDS * 0.9 and len(samples) >= config.SIT_CALIBRATION_MIN_SAMPLES:
-            self.sit_shoulder_y = sorted(values)[len(values) // 2]
-            self._reset_calibration_samples()
-            return SITTING
-        return None
 
     def _reset_calibration_samples(self):
         self.calibration_samples.clear()
+        self.shoulder_stable_samples.clear()
+        self._clear_resit_latch()
         self.debug["calibration"] = None
+        self.debug["sit_relock"] = None
+        self.debug["resit"] = None
+        self.debug["face_frontal"] = False
 
     def _reset_sitting_baseline(self):
-        """away 이후에는 자리·카메라가 바뀌었을 수 있으므로 기준선을 다시 잡는다."""
+        """away 이후: 기준선 폐기 후 다시 앉음(bootstrap)부터."""
         self.sit_shoulder_y = None
         self.posture = None
         self.debug["rise"] = None
+        self._clear_resit_latch()
         self._reset_calibration_samples()
+        self._clear_stand_rising()
+        self._prev_shoulder_y = None
         self.nod.reset()
         self.face_last_seen = 0.0
         self.pose_last_seen = 0.0
         self.mouth_anchor.reset()
-        self.drink_hold_until = 0.0
-        self.drink_sip_gap_until = 0.0
+        self.drink_arm_until = 0.0
+        self.drink_mouth_gap_until = 0.0
         self.drink_armed = False
         self.drink_brand = None
+        self.snack_arm_until = 0.0
+        self.snack_mouth_gap_until = 0.0
+        self.snack_armed = False
+        self.snack_pending = False
+        self.snack_hand.reset()
+        self.snack_chew.reset()
 
-    def _drink_boxes(self):
-        """[(class_name, xyxy), ...]"""
-        return [(name, box) for name, _, box in self.debug["boxes"] if name in YOLO_DRINK_CLASSES]
+    def _ingest_boxes(self, classes):
+        """[(class_name, xyxy), ...] for the given class set."""
+        return [(name, box) for name, _, box in self.debug["boxes"] if name in classes]
 
-    def _nearest_drink_to_point(self, point_px):
-        """점과 가장 가까운 drink 박스. (class_name, dist) 또는 (None, inf)."""
-        if point_px is None:
-            return None, float("inf")
-        best_name, best_dist = None, float("inf")
-        for name, box in self._drink_boxes():
-            d = point_to_box_dist(point_px, box)
+    def _box_between_hand_mouth(self, hand_px, mouth_px, pad_px, classes):
+        """손–입 선분과 교차하는 박스 중 입에 가장 가까운 (name, box) 또는 (None, None)."""
+        if not hand_px or mouth_px is None:
+            return None, None
+        best_name, best_box, best_dist = None, None, float("inf")
+        for name, box in self._ingest_boxes(classes):
+            if not any(segment_hits_box(hp, mouth_px, box, pad_px) for hp in hand_px):
+                continue
+            d = point_to_box_dist(mouth_px, box)
             if d < best_dist:
-                best_name, best_dist = name, d
-        return best_name, best_dist
+                best_name, best_box, best_dist = name, box, d
+        return best_name, best_box
 
-    def _nearest_drink_to_hands(self, hand_px, shoulder_width_px: float):
-        """손들 중 어느 한 점과도 가장 가까운 drink 박스."""
-        if shoulder_width_px <= 0 or not hand_px:
-            return None, float("inf")
-        best_name, best_dist = None, float("inf")
-        for hp in hand_px:
-            name, dist = self._nearest_drink_to_point(hp)
-            if dist < best_dist:
-                best_name, best_dist = name, dist
-        return best_name, best_dist
-
-    def _drink_near_hands(self, hand_px, shoulder_width_px: float) -> bool:
-        name, dist = self._nearest_drink_to_hands(hand_px, shoulder_width_px)
-        if name is None:
-            return False
-        return dist <= shoulder_width_px * config.DRINK_CUP_DISTANCE
-
-    def _drink_class_at_mouth(self, mouth_px, max_dist_px: float):
-        """입 근처 drink 클래스. max_dist_px 이내만. 없으면 None."""
-        if max_dist_px <= 0 or mouth_px is None:
-            return None
-        name, dist = self._nearest_drink_to_point(mouth_px)
-        if name is None or dist > max_dist_px:
-            return None
-        return name
+    def _box_covering_mouth(self, mouth_px, pad_px, classes):
+        """입을 가리는 박스 중 가장 가까운 (name, box) 또는 (None, None)."""
+        if mouth_px is None:
+            return None, None
+        best_name, best_box, best_dist = None, None, float("inf")
+        for name, box in self._ingest_boxes(classes):
+            if not box_covers_point(box, mouth_px, pad_px):
+                continue
+            d = point_to_box_dist(mouth_px, box)
+            if d < best_dist:
+                best_name, best_box, best_dist = name, box, d
+        return best_name, best_box
 
     @staticmethod
     def _drink_event_for_class(name: str | None) -> str:
@@ -471,22 +661,16 @@ class VisionDetector:
         return DRINK_EVENT_BY_CLASS.get(name, "drink_water")
 
     def _drink_blocks_cover(self, w: int, h: int) -> bool:
-        """손에 음료가 있거나 입 앵커 근처에 음료가 있으면 cover yawn/snack 억제."""
+        """음료 armed 이거나 음료 박스가 입을 가리면 yawn cover 억제."""
+        if self.drink_armed:
+            return True
         mouth = self.debug.get("mouth_center")
-        sw = self.debug.get("shoulder_width")
-        named = self.debug.get("pose_named") or {}
-        if not sw:
+        if not mouth:
             return False
-        hand_px = [
-            (named[k][0] * w, named[k][1] * h)
-            for k in ("l_wrist", "r_wrist", "l_index", "r_index")
-            if named.get(k)
-        ]
-        mouth_px = (mouth[0] * w, mouth[1] * h) if mouth else None
-        mouth_limit = h * config.DRINK_HAND_MOUTH_FRAC
-        return self._drink_near_hands(hand_px, sw) or (
-            self._drink_class_at_mouth(mouth_px, mouth_limit) is not None
-        )
+        mouth_px = (mouth[0] * w, mouth[1] * h)
+        pad = h * config.INGEST_BOX_PAD_FRAC
+        name, _ = self._box_covering_mouth(mouth_px, pad, YOLO_DRINK_CLASSES)
+        return name is not None
 
     def analyze_frame(self, frame, frame_count: int):
         """(순간 이벤트 목록, 이번 프레임에서 관측된 존재 상태) 반환."""
@@ -522,20 +706,12 @@ class VisionDetector:
             # TODO: YOLO 결과 사용처 → 1·2(person 박스), 8(person 유지), 10(음식)
             # 9(컵/병)는 Pose 프레임에서 손·입 위치와 함께 판정한다.
 
-            # 6. 손-입 cover 중 음료가 입·손 근처면 물 마시기로 보고 yawn/snack cover 제외
-            if ((self.mouth_cover.start is not None or self.snack_cover.start is not None)
-                    and self._drink_blocks_cover(w, h)):
-                self.mouth_cover.block()
-                self.snack_cover.block()
-
-            # 10. 간식 지름길: 손이 입을 가린 동안 손 근처에 YOLO 음식이 보이면 씹기를 기다리지 않는다
-            mouth_center, shoulder_width = self.debug["mouth_center"], self.debug["shoulder_width"]
-            if self.snack_cover.start is not None and mouth_center and shoulder_width:
-                for name, _, (x1, y1, x2, y2) in self.debug["boxes"]:
-                    if name in YOLO_FOOD_CLASSES and math.dist(
-                        ((x1 + x2) / 2, (y1 + y2) / 2), (mouth_center[0] * w, mouth_center[1] * h)
-                    ) <= shoulder_width * config.DRINK_CUP_DISTANCE:
-                        self.snack_food_seen = True
+            # 6. yawn/snack-hand cover 중 음료 armed/입 가림이면 물 마시기로 보고 제외
+            if self._drink_blocks_cover(w, h):
+                if self.mouth_cover.start is not None:
+                    self.mouth_cover.block()
+                if self.snack_hand.start is not None:
+                    self.snack_hand.block()
 
         if self.target_box is None:
             self.debug["mouth_points"] = None
@@ -546,23 +722,36 @@ class VisionDetector:
             self.debug["arms_up"] = False
             self.debug["arms_up_latched"] = False
             self.debug["arms_held"] = 0.0
-            self.drink_hold.update(False, now)
-            self.drink_sip.update(False, now)
+            self.drink_arm.update(False, now)
+            self.drink_mouth.update(False, now)
             self.drink_brand = None
             self.drink_armed = False
+            self.snack_arm.update(False, now)
+            self.snack_mouth.update(False, now)
+            self.snack_armed = False
+            self.snack_pending = False
+            self.snack_hand.reset()
+            self.snack_chew.reset()
             self.debug["drink_held"] = 0.0
             self.debug["drink_holding"] = False
             self.debug["drink_sipping"] = False
             self.debug["drink_armed"] = False
             self.debug["drink_cup_at_mouth"] = False
             self.debug["drink_brand"] = None
+            self.debug["snack_held"] = 0.0
+            self.debug["snack_holding"] = False
+            self.debug["snack_armed"] = False
+            self.debug["snack_box_at_mouth"] = False
+            self.debug["snack_hand_at_mouth"] = False
+            self.debug["snack_sipping"] = False
             self.debug["yawn_covering"] = False
-            self.snack_pending = False
-            self.snack_food_seen = False
-            self.snack_cover.update(False, now)
-            self.snack_chew.reset()
             self.debug["snack_pending"] = False
-            self.debug["snack_food_seen"] = False
+            self.debug["snack_chewing"] = False
+            # standup 확정 전 rising만 STANDING 유지. 확정 후·앉은 채 유실 → away
+            if self._stand_rising_active(now) and self.presence.state in (SITTING, None, PRESENT):
+                self.posture = STANDING
+                self.debug["stand_rising"] = True
+                return events, STANDING
             return events, ABSENT
 
         crop, (x0, y0, cw, ch) = self._crop_target(frame)
@@ -608,14 +797,14 @@ class VisionDetector:
                     self.last_yawn_time = now
                     events.append("yawn")
 
-                # 10. 간식: 대기 중이면 jawOpen 작은 진동(씹기)을 센다
+                # 10. 간식: armed 직후 씹기 창에서 jawOpen 작은 진동을 센다
                 chewing = False
-                if self.snack_pending:
+                if self.snack_pending or self.snack_armed:
                     if self.snack_chew.update(jaw_open, now):
                         self.snack_pending = False
+                        self.snack_armed = False
                         self.snack_chew.reset()
                         events.append("eat_snack")
-                        chewing = False
                     else:
                         chewing = self.snack_chew.above
                 self.debug["snack_chewing"] = chewing
@@ -718,9 +907,6 @@ class VisionDetector:
 
                 mouth_px_cover = (mouth_center[0] * w, mouth_center[1] * h)
                 hand_mouth_limit = shoulder_width * config.HAND_MOUTH_DISTANCE
-                covering = shoulder_width > 0 and any(
-                    math.dist(hp, mouth_px_cover) <= hand_mouth_limit for hp in hand_px
-                )
                 # 가린 하품: 입 근처이되 손이 턱 아래쪽만 있으면 제외 (얼굴을 가린 자세)
                 below_slack = shoulder_width * config.YAWN_COVER_BELOW_FRAC
                 yawn_covering = shoulder_width > 0 and any(
@@ -730,75 +916,105 @@ class VisionDetector:
                 )
                 self.debug["yawn_covering"] = yawn_covering
 
-                # Stage 1: 음료가 손에 일정 시간 이상 → drink_armed
-                # 브랜드는 "지금 손에 가장 가까운 박스"로 갱신 (화면에 있는 펩시 sticky 금지)
-                nearest_name, nearest_dist = self._nearest_drink_to_hands(hand_px, shoulder_width)
-                holding = (
-                    nearest_name is not None
-                    and nearest_dist <= shoulder_width * config.DRINK_CUP_DISTANCE
+                # 섭취 기하: 손–입 선분 ∩ 박스 → armed / 박스가 입 가림 → 확정
+                mouth_px = (mouth_center[0] * w, mouth_center[1] * h)
+                pad = h * config.INGEST_BOX_PAD_FRAC
+
+                between_drink, _ = self._box_between_hand_mouth(
+                    hand_px, mouth_px, pad, YOLO_DRINK_CLASSES
                 )
-                hold_t = self.drink_hold.update(holding, now)
-                self.debug["drink_holding"] = holding
-                self.debug["drink_held"] = hold_t
-                if holding:
-                    self.drink_brand = nearest_name
-                    if hold_t >= config.DRINK_HOLD_SECONDS:
+                drink_between = between_drink is not None
+                drink_arm_t = self.drink_arm.update(drink_between, now)
+                self.debug["drink_holding"] = drink_between
+                self.debug["drink_held"] = drink_arm_t
+                if drink_between:
+                    self.drink_brand = between_drink
+                    if drink_arm_t >= config.INGEST_ARM_SECONDS:
                         self.drink_armed = True
-                        self.drink_hold_until = now + config.DRINK_HOLD_GRACE
-                held_recently = holding or now < self.drink_hold_until
-                if not held_recently:
+                        self.drink_arm_until = now + config.INGEST_ARM_GRACE
+                drink_recent = drink_between or now < self.drink_arm_until
+                if not drink_recent:
                     self.drink_armed = False
                     self.drink_brand = None
                 self.debug["drink_armed"] = self.drink_armed
 
-                # Stage 2: sip = 손↔입 + 입↔음료 (둘 다 프레임높이×FRAC, 책상 컵+턱 괴기 FP 차단)
-                mouth_px = (mouth_center[0] * w, mouth_center[1] * h)
-                mouth_limit = h * config.DRINK_HAND_MOUTH_FRAC
-                hand_at_mouth = any(math.dist(hp, mouth_px) <= mouth_limit for hp in hand_px)
-                mouth_brand = self._drink_class_at_mouth(mouth_px, mouth_limit)
-                cup_at_mouth = mouth_brand is not None
-                self.debug["drink_cup_at_mouth"] = cup_at_mouth
-                sip_raw = (
-                    self.drink_armed and held_recently and hand_at_mouth and cup_at_mouth
+                mouth_drink, _ = self._box_covering_mouth(mouth_px, pad, YOLO_DRINK_CLASSES)
+                drink_at_mouth = mouth_drink is not None
+                self.debug["drink_cup_at_mouth"] = drink_at_mouth
+                drink_sip_raw = self.drink_armed and drink_recent and drink_at_mouth
+                if drink_sip_raw:
+                    self.drink_mouth_gap_until = now + config.INGEST_MOUTH_GAP
+                drink_sipping = drink_sip_raw or (
+                    self.drink_armed and drink_recent and now < self.drink_mouth_gap_until
                 )
-                if sip_raw:
-                    self.drink_sip_gap_until = now + config.DRINK_SIP_GAP
-                sipping = sip_raw or (
-                    self.drink_armed and held_recently and cup_at_mouth
-                    and now < self.drink_sip_gap_until
-                )
-                sip_t = self.drink_sip.update(sipping, now)
-                self.debug["drink_sipping"] = sipping
-                # 브랜드: 입 근처 음료 박스 > 손에 든 박스 > sticky
-                event_brand = mouth_brand or (nearest_name if holding else None) or self.drink_brand
+                drink_sip_t = self.drink_mouth.update(drink_sipping, now)
+                self.debug["drink_sipping"] = drink_sipping
+                event_brand = mouth_drink or (between_drink if drink_between else None) or self.drink_brand
                 self.debug["drink_brand"] = event_brand
-                if sip_t >= config.DRINK_SIP_SECONDS:
+                if drink_sip_t >= config.INGEST_MOUTH_SECONDS:
                     events.append(self._drink_event_for_class(event_brand))
 
-                if self.drink_armed and (holding or held_recently):
+                if self.drink_armed and drink_recent:
                     self.mouth_cover.block()
-                    self.snack_cover.block()
+
+                between_snack, _ = self._box_between_hand_mouth(
+                    hand_px, mouth_px, pad, YOLO_FOOD_CLASSES
+                )
+                snack_between = between_snack is not None
+                snack_arm_t = self.snack_arm.update(snack_between, now)
+                self.debug["snack_holding"] = snack_between
+                self.debug["snack_held"] = snack_arm_t
+                if snack_between and snack_arm_t >= config.INGEST_ARM_SECONDS:
+                    was_armed = self.snack_armed
+                    self.snack_armed = True
+                    self.snack_arm_until = now + config.INGEST_ARM_GRACE
+                    if not was_armed:
+                        self.snack_pending = True
+                        self.snack_since = now
+                        self.snack_chew.reset()
+                snack_recent = snack_between or now < self.snack_arm_until
+                if not snack_recent:
+                    self.snack_armed = False
+                self.debug["snack_armed"] = self.snack_armed
+
+                mouth_snack, _ = self._box_covering_mouth(mouth_px, pad, YOLO_FOOD_CLASSES)
+                snack_at_mouth = mouth_snack is not None
+                self.debug["snack_box_at_mouth"] = snack_at_mouth
+                snack_sip_raw = self.snack_armed and snack_recent and snack_at_mouth
+                if snack_sip_raw:
+                    self.snack_mouth_gap_until = now + config.INGEST_MOUTH_GAP
+                snack_sipping = snack_sip_raw or (
+                    self.snack_armed and snack_recent and now < self.snack_mouth_gap_until
+                )
+                snack_sip_t = self.snack_mouth.update(snack_sipping, now)
+                self.debug["snack_sipping"] = snack_sipping
+                if snack_sip_t >= config.INGEST_MOUTH_SECONDS:
+                    self.snack_pending = False
+                    self.snack_armed = False
+                    self.snack_hand.reset()
+                    self.snack_chew.reset()
+                    events.append("eat_snack")
+
+                # (B) 손→입 → 손 뗌 → 씹기 대기 (YOLO snack 불필요). 음료 중이면 block
+                hand_at_mouth = shoulder_width > 0 and any(
+                    math.dist(hp, mouth_px) <= hand_mouth_limit for hp in hand_px
+                )
+                if self.drink_armed and drink_recent:
+                    self.snack_hand.block()
+                if self.snack_hand.update(hand_at_mouth, now):
+                    self.snack_pending = True
+                    self.snack_since = now
+                    self.snack_chew.reset()
+                elif self.snack_pending and now - self.snack_since > config.SNACK_CHEW_WINDOW:
+                    self.snack_pending = False
+                    self.snack_chew.reset()
+                self.debug["snack_pending"] = self.snack_pending
+                self.debug["snack_hand_at_mouth"] = hand_at_mouth
 
                 cover_start = self.mouth_cover.start
                 if self.mouth_cover.update(yawn_covering, now) and self.last_yawn_time < cover_start:
                     self.last_yawn_time = now
                     events.append("yawn")
-
-                # 10. 간식: 같은 covering 으로 손-입 접근 구간을 잡는다 (시간 조건만 다름)
-                if covering and self.snack_cover.start is None:
-                    self.snack_food_seen = False      # 새 접근마다 음식 지름길 초기화
-                if self.snack_cover.update(covering, now):
-                    if self.snack_food_seen:          # 손 근처에 음식이 보였으면 씹기 대기 없이 확정
-                        self.snack_food_seen = False
-                        events.append("eat_snack")
-                    else:
-                        self.snack_pending = True     # 접근 끝 → 뒤따르는 씹기를 기다린다
-                        self.snack_since = now
-                        self.snack_chew.reset()
-                elif self.snack_pending and now - self.snack_since > config.SNACK_CHEW_WINDOW:
-                    self.snack_pending = False        # 씹기가 뒤따르지 않음 → 취소
-                self.debug["snack_pending"] = self.snack_pending
-                self.debug["snack_food_seen"] = self.snack_food_seen
 
                 # 4. 팔 들기: 진입은 엄격(양팔 up), 이후 팔꿈치 유실 시에도 latch 유지
                 arm_pairs = (
@@ -863,14 +1079,24 @@ class VisionDetector:
                 self.debug["torso_yaw"] = None
                 self.debug["shoulder_tilt"] = None
                 self.debug["waist_blocked_by_head"] = False
-                self.drink_hold.update(False, now)
-                self.drink_sip.update(False, now)
-                if now >= self.drink_hold_until:
+                self.drink_arm.update(False, now)
+                self.drink_mouth.update(False, now)
+                self.snack_arm.update(False, now)
+                self.snack_mouth.update(False, now)
+                if now >= self.drink_arm_until:
                     self.drink_brand = None
+                    self.drink_armed = False
+                if now >= self.snack_arm_until:
+                    self.snack_armed = False
                 self.debug["drink_held"] = 0.0
                 self.debug["drink_holding"] = False
                 self.debug["drink_sipping"] = False
+                self.debug["drink_armed"] = self.drink_armed
                 self.debug["drink_brand"] = self.drink_brand
+                self.debug["snack_held"] = 0.0
+                self.debug["snack_holding"] = False
+                self.debug["snack_sipping"] = False
+                self.debug["snack_armed"] = self.snack_armed
                 self.debug["mouth_frozen"] = self.mouth_anchor.frozen
                 self.arms_up_latched = False
                 self.arms_hold.update(False, now)
@@ -878,8 +1104,17 @@ class VisionDetector:
                 self.debug["arms_up_latched"] = False
                 self.debug["arms_held"] = 0.0
                 self.debug["stand_blocked"] = False
+                # Pose 유실: 재앉기(SITTING)가 잡히지 않았을 때만 standing 유지
+                if self.posture != SITTING and (
+                    self._stand_rising_active(now) or self.presence.state == STANDING
+                ):
+                    self.posture = STANDING
 
-        # Pose 가 실패해도(예: 일어서서 머리가 화면 밖) 직전 자세를 유지. 기준선을 잡기 전에는 자세 모름.
+        # 재앉기로 SITTING 이 나오면 그대로 전달 (예전엔 STANDING 강제라 away 후에만 sit 가능했음)
+        if self.posture == SITTING:
+            return events, SITTING
+        if self._stand_rising_active(now) or self.presence.state == STANDING:
+            return events, STANDING
         return events, self.posture or PRESENT
 
     def get_latest_frame_base64(self):
@@ -923,7 +1158,8 @@ class VisionDetector:
         }
 
     async def _send_event(self, event: str, now: float, **extra):
-        print(f"📡 이벤트 전송: {event}")
+        stamp = datetime.fromtimestamp(now).strftime("%H:%M:%S.%f")[:-3]
+        print(f"📡 이벤트 전송: [{stamp}] {event}")
         payload = {"type": "event", "event": event, "timestamp": now, **extra}
         await ws_manager.broadcast_json(payload)
         self.debug["last_event"] = event
@@ -983,19 +1219,26 @@ class VisionDetector:
                 if transition:
                     kind = transition[0]
                     if kind == SOFT_AWAY:
-                        print("🧍 soft away → away_pending")
+                        stamp = datetime.fromtimestamp(now).strftime("%H:%M:%S.%f")[:-3]
+                        print(f"🧍 [{stamp}] soft away → away_pending")
                         await self._send_event(
                             "away_pending",
                             now,
                             timeout=config.AWAY_PROMPT_SECONDS,
                         )
                     elif kind == SOFT_CANCEL:
-                        print("🧍 soft away 취소")
+                        stamp = datetime.fromtimestamp(now).strftime("%H:%M:%S.%f")[:-3]
+                        print(f"🧍 [{stamp}] soft away 취소")
                         await self._send_event("away_dismissed", now)
                     else:
-                        print(f"🧍 상태 변경: {transition[0]} → {transition[1]}")
+                        stamp = datetime.fromtimestamp(now).strftime("%H:%M:%S.%f")[:-3]
+                        print(f"🧍 [{stamp}] 상태 변경: {transition[0]} → {transition[1]}")
                         if transition[1] == ABSENT:
                             self._reset_sitting_baseline()
+                        if transition[1] == STANDING:
+                            self._clear_stand_rising()
+                        if transition[1] == SITTING:
+                            self._clear_resit_latch()
                         for transition_event in TRANSITION_EVENTS.get(transition, []):
                             await self._send_event(transition_event, now)
 

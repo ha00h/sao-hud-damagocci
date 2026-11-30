@@ -1,5 +1,5 @@
 ABSENT = "absent"
-PRESENT = "present"  # 사람은 있지만 앉은 기준선을 아직 못 잡아 자세를 모름 (처음 실행, away 이후)
+PRESENT = "present"  # 레거시: 가능하면 바로 SITTING 으로 감
 SITTING = "sitting"
 STANDING = "standing"
 
@@ -9,7 +9,6 @@ SOFT_CANCEL = "soft_cancel"  # 소프트 대기 중 사람 복귀 / 사용자 �
 
 # (이전 상태, 새 상태) → Flutter 로 보낼 이벤트들 (순서대로)
 # 앱은 sit_down 을 기준으로 앉은 시간 스탯 변화를 시작하므로, 앉은 상태가 되는 모든 전이에 sit_down 을 포함한다.
-# ABSENT 전이는 soft 대기 뒤 하드 확정될 때만 여기로 온다 (away).
 TRANSITION_EVENTS = {
     (None, SITTING): ["sit_down"],
     (PRESENT, SITTING): ["sit_down"],
@@ -25,12 +24,12 @@ TRANSITION_EVENTS = {
 
 
 class PresenceTracker:
-    """프레임마다 관측된 상태가 confirm 시간 동안 유지돼야 상태를 확정한다.
+    """관측 상태가 confirm 시간 유지되면 확정.
 
-    away 확정은 두 단계:
-    1) absent 관측이 confirm 시간을 채우면 soft away (away_pending) — 상태는 아직 이전 유지
-    2) soft 대기(away_prompt_seconds)가 끝나거나 사용자가 확인하면 ABSENT + away
-       soft 대기 중 사람이 보이거나 away_cancel 이면 soft 취소
+    - 시작/복귀/오판보정 → sitting 은 짧게
+    - sitting→standing 짧게 (Front 웹캠에서 곧 Pose 유실)
+    - sitting→absent 길게 / standing→absent 보통
+    - absent 는 soft away(away_pending) 후 하드 away
     """
 
     def __init__(
@@ -38,12 +37,20 @@ class PresenceTracker:
         confirm_seconds: float,
         away_from_sitting_seconds: float | None = None,
         away_prompt_seconds: float = 8.0,
+        stand_confirm_seconds: float | None = None,
+        sit_confirm_seconds: float | None = None,
     ):
         self.confirm_seconds = confirm_seconds
         self.away_from_sitting_seconds = (
             away_from_sitting_seconds if away_from_sitting_seconds is not None else confirm_seconds
         )
         self.away_prompt_seconds = away_prompt_seconds
+        self.stand_confirm_seconds = (
+            stand_confirm_seconds if stand_confirm_seconds is not None else confirm_seconds
+        )
+        self.sit_confirm_seconds = (
+            sit_confirm_seconds if sit_confirm_seconds is not None else confirm_seconds
+        )
         self.state = None
         self.candidate = None
         self.candidate_since = 0.0
@@ -58,6 +65,10 @@ class PresenceTracker:
     def confirm_needed(self, observed: str) -> float:
         if observed == ABSENT and self.state == SITTING:
             return self.away_from_sitting_seconds
+        if observed == STANDING and self.state == SITTING:
+            return self.stand_confirm_seconds
+        if observed == SITTING:
+            return self.sit_confirm_seconds
         return self.confirm_seconds
 
     def update(self, observed: str, now: float):
@@ -89,7 +100,6 @@ class PresenceTracker:
         if now - self.candidate_since < self.confirm_needed(observed):
             return None
 
-        # absent 로 확정될 참이면 soft 대기로 넘긴다 (첫 확정 None→absent 포함).
         if observed == ABSENT:
             self._soft_absent = True
             self._soft_absent_since = now

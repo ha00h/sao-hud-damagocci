@@ -17,6 +17,12 @@ class EventLogNotifier extends StateNotifier<List<HudEvent>> {
     state = [...state, HudEvent(action, at ?? DateTime.now())];
   }
 
+  /// 마지막 이벤트가 [action]이면 제거한다. 오탐 취소에 쓴다.
+  void removeLastIf(HudAction action) {
+    if (state.isEmpty || state.last.action != action) return;
+    state = List.unmodifiable(state.sublist(0, state.length - 1));
+  }
+
   /// 저장해 둔 기록으로 바꾼다 (로그인 시 오늘 기록 복원).
   void restore(List<HudEvent> events) {
     state = List.unmodifiable(events);
@@ -45,6 +51,13 @@ class HudController {
 
   final Ref _ref;
 
+  /// stand_up 직후 이 시간 안의 sit_down 이면 둘 다 오탐으로 취소한다.
+  static const standUpFlickerWindow = Duration(milliseconds: 1500);
+
+  DateTime? _lastStandUpAt;
+  DateTime? _sittingSinceBeforeStandUp;
+  bool _standUpWasRecorded = false;
+
   /// [at]은 서버가 보낸 발생 시각. 없으면 지금.
   void perform(String id, {DateTime? at, EventSource source = EventSource.user}) {
     final action = HudAction.fromId(id);
@@ -52,19 +65,64 @@ class HudController {
       debugPrint('Unknown event: $id');
       return;
     }
+    final time = at ?? DateTime.now();
+
+    // stand_up → 1.5초 이내 sit_down: stand_up 을 되돌리고 sit_down 도 무시한다.
+    if (action == HudAction.sitDown) {
+      final standAt = _lastStandUpAt;
+      if (standAt != null &&
+          !time.isBefore(standAt) &&
+          time.difference(standAt) <= standUpFlickerWindow) {
+        _cancelFlickerStandUp();
+        debugPrint(
+          'Ignoring stand_up+sit_down flicker within ${standUpFlickerWindow.inMilliseconds}ms',
+        );
+        return;
+      }
+    }
+
     // 앉음 여부는 로그인·스킬 사용 여부와 무관하게 추적한다 (로그인 전에 온 sit_down 도 유지).
     if (action == HudAction.sitDown) {
-      setSitting(true, at: at);
-    } else if (action == HudAction.standUp || action == HudAction.away) {
+      setSitting(true, at: time);
+      _clearStandUpPending();
+    } else if (action == HudAction.standUp) {
+      _sittingSinceBeforeStandUp = _ref.read(sittingSinceProvider);
+      _lastStandUpAt = time;
       setSitting(false);
+    } else if (action == HudAction.away) {
+      setSitting(false);
+      _clearStandUpPending();
     }
 
     if (_ref.read(sessionProvider) == null) return;
     if (_ref.read(disabledSkillsProvider).contains(action)) return;
-    final time = at ?? DateTime.now();
     _ref.read(statsProvider.notifier).handleEvent(action);
     _ref.read(eventLogProvider.notifier).add(action, time);
     _ref.read(hudRecorderProvider).event(action, time, source);
+    if (action == HudAction.standUp) _standUpWasRecorded = true;
+  }
+
+  void _clearStandUpPending() {
+    _lastStandUpAt = null;
+    _sittingSinceBeforeStandUp = null;
+    _standUpWasRecorded = false;
+  }
+
+  /// 짧은 stand_up 오탐을 취소: 앉음 복원 + (기록됐다면) 스탯·이벤트 로그 되돌림.
+  void _cancelFlickerStandUp() {
+    final since = _sittingSinceBeforeStandUp;
+    _ref.read(sittingTickerProvider).setSitting(true);
+    _ref.read(sittingSinceProvider.notifier).state = since;
+    if (_standUpWasRecorded) {
+      final delta = eventEffects[HudAction.standUp];
+      if (delta != null) {
+        _ref.read(statsProvider.notifier).applyDelta(
+              StatDelta(hp: -delta.hp, sp: -delta.sp, mp: -delta.mp, fatigue: -delta.fatigue),
+            );
+      }
+      _ref.read(eventLogProvider.notifier).removeLastIf(HudAction.standUp);
+    }
+    _clearStandUpPending();
   }
 
   /// 앉음 상태만 바꾼다 (기록·스탯 변화 없음). 앉아 있는 동안 시간에 따른 스탯 감소가 돈다.

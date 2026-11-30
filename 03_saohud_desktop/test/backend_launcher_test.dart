@@ -23,10 +23,49 @@ void main() {
 
     expect(BackendCommand.findDev(from: app.path), isNull, reason: 'no .venv yet');
 
-    File('${backend.path}/.venv/bin/python').createSync(recursive: true);
+    final python = Platform.isWindows
+        ? File('${backend.path}/.venv/Scripts/python.exe')
+        : File('${backend.path}/.venv/bin/python');
+    python.createSync(recursive: true);
     final command = BackendCommand.findDev(from: app.path)!;
     expect(command.workingDirectory, backend.path);
-    expect(command.executable, '${backend.path}/.venv/bin/python');
+    expect(command.executable, python.path);
     expect(command.arguments, ['main.py']);
+  });
+
+  test('finds python_backend beside a Windows Release exe', () {
+    final root = Directory.systemTemp.createTempSync('backend_find_win_release');
+    addTearDown(() => root.deleteSync(recursive: true));
+    final release = Directory('${root.path}/Release')..createSync();
+    final backend = Directory('${release.path}/python_backend')..createSync();
+    File('${backend.path}/main.py').writeAsStringSync('');
+
+    expect(BackendCommand.findDev(from: release.path), isNull, reason: 'no .venv yet');
+
+    final python = Platform.isWindows
+        ? File('${backend.path}/.venv/Scripts/python.exe')
+        : File('${backend.path}/.venv/bin/python');
+    python.createSync(recursive: true);
+    final command = BackendCommand.findDev(from: release.path)!;
+    expect(command.workingDirectory, backend.path);
+    expect(command.executable, python.path);
+  });
+
+  test('finds python_backend beside a macOS .app bundle', () {
+    final root = Directory.systemTemp.createTempSync('backend_find_mac_app');
+    addTearDown(() => root.deleteSync(recursive: true));
+    final macos = Directory('${root.path}/Status HUD.app/Contents/MacOS')..createSync(recursive: true);
+    final backend = Directory('${root.path}/python_backend')..createSync();
+    File('${backend.path}/main.py').writeAsStringSync('');
+
+    expect(BackendCommand.findDev(from: macos.path), isNull, reason: 'no .venv yet');
+
+    final python = Platform.isWindows
+        ? File('${backend.path}/.venv/Scripts/python.exe')
+        : File('${backend.path}/.venv/bin/python');
+    python.createSync(recursive: true);
+    final command = BackendCommand.findDev(from: macos.path)!;
+    expect(command.workingDirectory, backend.path);
+    expect(command.executable, python.path);
   });
 }

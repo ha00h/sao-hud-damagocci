@@ -87,7 +87,7 @@ ultralytics-platform==0.1.109
 ultralytics-thop==2.2.5
 urllib3==2.8.0
 uvicorn==0.54.0
-uvloop==0.23.0
+uvloop==0.23.0; sys_platform != "win32"
 watchfiles==1.3.0
 websockets==17.4
 pyobjc-core==13.0; sys_platform == "darwin"

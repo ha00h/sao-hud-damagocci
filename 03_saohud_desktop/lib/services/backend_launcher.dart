@@ -73,7 +73,8 @@ class BackendCommand {
   final List<String> arguments;
   final String workingDirectory;
 
-  /// 개발 모드: 앱 실행 파일에서 위로 올라가며 `python_backend/main.py`와 `.venv`를 찾는다.
+  /// 앱/개발 모드: 실행 파일 기준으로 위로 올라가며 `python_backend`를 찾는다.
+  /// Release 옆(`…/Release/python_backend`) 또는 모노레포(`…/damagocci/python_backend`) 배치를 지원한다.
   /// `--dart-define=BACKEND_DIR=...`로 직접 지정할 수도 있다.
   static BackendCommand? findDev({String? from, String? backendDir}) {
     final configured = backendDir ?? const String.fromEnvironment('BACKEND_DIR');
@@ -82,13 +83,28 @@ class BackendCommand {
       for (var dir = Directory(from ?? File(Platform.resolvedExecutable).parent.path);
           dir.parent.path != dir.path;
           dir = dir.parent)
-        '${dir.path}/python_backend',
+        '${dir.path}${Platform.pathSeparator}python_backend',
     ];
     for (final path in candidates) {
-      final python = '$path/.venv/bin/python';
-      if (File('$path/main.py').existsSync() && File(python).existsSync()) {
+      final python = _venvPython(path);
+      if (python != null && File('$path${Platform.pathSeparator}main.py').existsSync()) {
         return BackendCommand(python, const ['main.py'], path);
       }
+    }
+    return null;
+  }
+
+  /// macOS/Linux: `.venv/bin/python`, Windows: `.venv/Scripts/python.exe`
+  static String? _venvPython(String backendPath) {
+    final sep = Platform.pathSeparator;
+    final candidates = Platform.isWindows
+        ? <String>['$backendPath$sep.venv${sep}Scripts${sep}python.exe']
+        : <String>[
+            '$backendPath$sep.venv${sep}bin${sep}python',
+            '$backendPath$sep.venv${sep}bin${sep}python3',
+          ];
+    for (final path in candidates) {
+      if (File(path).existsSync()) return path;
     }
     return null;
   }

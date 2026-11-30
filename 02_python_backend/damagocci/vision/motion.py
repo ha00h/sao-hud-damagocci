@@ -125,6 +125,54 @@ def point_to_box_dist(point, box) -> float:
     return math.hypot(x - cx, y - cy)
 
 
+def _pad_box(box, pad_px: float):
+    x1, y1, x2, y2 = box
+    return (x1 - pad_px, y1 - pad_px, x2 + pad_px, y2 + pad_px)
+
+
+def box_covers_point(box, point, pad_px: float = 0.0) -> bool:
+    """점이 xyxy 박스 안(또는 pad 확장 박스 안)이면 True."""
+    if point is None or box is None:
+        return False
+    x, y = point
+    x1, y1, x2, y2 = _pad_box(box, pad_px)
+    return x1 <= x <= x2 and y1 <= y <= y2
+
+
+def segment_hits_box(a, b, box, pad_px: float = 0.0) -> bool:
+    """두 점 a–b 선분이 xyxy 박스(pad 확장)와 교차하거나 끝점이 박스 안이면 True."""
+    if a is None or b is None or box is None:
+        return False
+    x1, y1, x2, y2 = _pad_box(box, pad_px)
+    ax, ay = a
+    bx, by = b
+    if (x1 <= ax <= x2 and y1 <= ay <= y2) or (x1 <= bx <= x2 and y1 <= by <= y2):
+        return True
+
+    # Liang–Barsky style: clip segment against axis-aligned rect
+    dx, dy = bx - ax, by - ay
+    p = (-dx, dx, -dy, dy)
+    q = (ax - x1, x2 - ax, ay - y1, y2 - ay)
+    u1, u2 = 0.0, 1.0
+    for pi, qi in zip(p, q):
+        if abs(pi) < 1e-9:
+            if qi < 0:
+                return False
+            continue
+        t = qi / pi
+        if pi < 0:
+            if t > u2:
+                return False
+            if t > u1:
+                u1 = t
+        else:
+            if t < u1:
+                return False
+            if t < u2:
+                u2 = t
+    return u1 <= u2
+
+
 class CoverEpisode:
     """손이 입을 가린 구간 하나를 추적한다. 손이 떨어지는 순간 조건을 만족했으면 True.
 

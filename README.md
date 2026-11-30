@@ -64,9 +64,5 @@ flutter run
 
 ## Firebase 설정 안내
 
-공개 저장소 보안을 위해 Firebase 클라이언트 설정 파일(`firebase_options.dart`, `google-services.json`, `GoogleService-Info.plist`, `.firebaserc`)은 `.gitignore`로 제외되어 있습니다.  
-데스크톱/모바일 앱에서 Firebase 동기화를 사용하려면 각 Flutter 폴더에서 아래 명령으로 본인 프로젝트 설정을 생성해 주세요.
-
-```bash
-flutterfire configure --project=<your-firebase-project-id>
-```
+보안 및 재현성을 위해 Firebase 클라이언트 설정 파일(`firebase_options.dart`, `google-services.json`, `GoogleService-Info.plist`, `.firebaserc`)은 제외되어 있습니다.  
+각 Flutter 폴더에서 `flutterfire configure --project=<your-firebase-project-id>`로 설정을 생성해 사용할 수 있습니다.
