@@ -1,0 +1,675 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Status HUD (나를 키우자) — 온디바이스 비전 AI 건강 HUD</title>
+  <style>
+    :root {
+      --bg: #070b16;
+      --bg2: #0d1428;
+      --surface: rgba(15, 23, 42, 0.82);
+      --border: rgba(148, 163, 184, 0.2);
+      --accent: #38bdf8;
+      --accent2: #818cf8;
+      --green: #34d399;
+      --purple: #c084fc;
+      --red: #f87171;
+      --amber: #fbbf24;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Noto Sans KR", sans-serif;
+      background: radial-gradient(circle at 85% 4%, rgba(56, 189, 248, 0.14), transparent 36%),
+                  radial-gradient(circle at 12% 35%, rgba(168, 85, 247, 0.1), transparent 38%),
+                  var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      word-break: keep-all;
+      overflow-wrap: break-word;
+    }
+    a { color: inherit; }
+    .container { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+    /* Navbar */
+    nav {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      backdrop-filter: blur(14px);
+      background: rgba(7, 11, 22, 0.78);
+      border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    }
+    .nav-inner {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      height: 64px;
+    }
+    .brand {
+      font-weight: 800;
+      font-size: 18px;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      text-decoration: none;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--accent), var(--green));
+      box-shadow: 0 0 12px var(--accent);
+    }
+    .nav-links { display: flex; gap: 22px; font-size: 14px; color: var(--muted); }
+    .nav-links a { text-decoration: none; transition: color 0.15s; }
+    .nav-links a:hover { color: var(--accent); }
+
+    /* Buttons & Badges */
+    .pill {
+      display: inline-block;
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--accent);
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      margin-bottom: 18px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      background: rgba(56, 189, 248, 0.15);
+      color: #7dd3fc;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .badge.green { background: rgba(52, 211, 153, 0.15); color: #86efac; border-color: rgba(52, 211, 153, 0.4); }
+    .badge.purple { background: rgba(192, 132, 252, 0.15); color: #d8b4fe; border-color: rgba(192, 132, 252, 0.4); }
+    .badge.red { background: rgba(248, 113, 113, 0.15); color: #fca5a5; border-color: rgba(248, 113, 113, 0.4); }
+    .badge.amber { background: rgba(251, 191, 36, 0.15); color: #fcd34d; border-color: rgba(251, 191, 36, 0.4); }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 12px 22px;
+      border-radius: 10px;
+      font-weight: 700;
+      text-decoration: none;
+      font-size: 15px;
+      border: none;
+      cursor: pointer;
+      transition: transform 0.15s ease, box-shadow 0.15s ease;
+    }
+    .btn:hover { transform: translateY(-1px); }
+    .btn-primary {
+      background: linear-gradient(90deg, var(--accent), var(--accent2));
+      color: #070b16;
+      box-shadow: 0 8px 24px rgba(56, 189, 248, 0.25);
+    }
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+    }
+    .btn-sm { padding: 8px 14px; font-size: 13.5px; border-radius: 8px; }
+
+    /* Hero */
+    .hero {
+      padding: 76px 0 64px;
+      text-align: center;
+    }
+    .hero h1 {
+      font-size: clamp(34px, 5vw, 56px);
+      font-weight: 800;
+      line-height: 1.16;
+      letter-spacing: -0.025em;
+    }
+    .hero h1 span {
+      background: linear-gradient(90deg, #38bdf8, #818cf8, #34d399);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .hero-sub {
+      max-width: 720px;
+      margin: 18px auto 30px;
+      color: var(--muted);
+      font-size: 18px;
+    }
+    .actions { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+    .hero-preview {
+      margin-top: 44px;
+      background: var(--surface);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      border-radius: 18px;
+      padding: 14px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    }
+    .hero-preview img {
+      width: 100%;
+      border-radius: 12px;
+      display: block;
+      cursor: zoom-in;
+    }
+    .hero-caption {
+      font-size: 13.5px;
+      color: var(--muted);
+      margin-top: 10px;
+    }
+
+    /* Sections */
+    section { padding: 68px 0; }
+    .sec-tag {
+      font-size: 12.5px;
+      font-weight: 800;
+      letter-spacing: 2px;
+      color: var(--accent);
+      text-transform: uppercase;
+      margin-bottom: 8px;
+    }
+    h2 {
+      font-size: clamp(24px, 3.2vw, 34px);
+      font-weight: 800;
+      margin-bottom: 12px;
+      letter-spacing: -0.02em;
+    }
+    .sec-desc { color: var(--muted); font-size: 16px; max-width: 740px; margin-bottom: 28px; }
+
+    /* Grids & Cards */
+    .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 20px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px;
+    }
+    .card.accent { border-color: rgba(56, 189, 248, 0.42); background: rgba(14, 30, 56, 0.78); }
+    .card.ok { border-color: rgba(52, 211, 153, 0.42); background: rgba(12, 40, 34, 0.52); }
+    .card.danger { border-color: rgba(248, 113, 113, 0.38); background: rgba(48, 18, 26, 0.45); }
+    .card h3 { font-size: 18px; margin: 10px 0 8px; color: #f8fafc; }
+    .card p { font-size: 14.8px; color: var(--muted); }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13px;
+      background: rgba(148, 163, 184, 0.14);
+      padding: 2px 6px;
+      border-radius: 5px;
+      color: #e2e8f0;
+    }
+
+    /* Interactive HUD Simulator */
+    .sim-box {
+      margin-top: 22px;
+      background: rgba(11, 18, 36, 0.92);
+      border: 1px solid rgba(56, 189, 248, 0.42);
+      border-radius: 18px;
+      padding: 26px;
+      display: grid;
+      grid-template-columns: 1.1fr 0.9fr;
+      gap: 26px;
+      align-items: center;
+    }
+    .hud-gauge { margin-bottom: 14px; }
+    .hud-gauge-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 14px;
+      font-weight: 700;
+      margin-bottom: 5px;
+    }
+    .gauge-track {
+      height: 12px;
+      background: rgba(148, 163, 184, 0.16);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .gauge-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.35s ease;
+    }
+    .sim-btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .sim-log {
+      margin-top: 14px;
+      font-size: 13.5px;
+      color: #7dd3fc;
+      min-height: 22px;
+    }
+
+    /* Gallery & Phone Mockups */
+    .shot-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .shot-card img {
+      width: 100%;
+      border-radius: 10px;
+      cursor: zoom-in;
+      display: block;
+    }
+    .shot-cap { font-size: 13.5px; color: #cbd5e1; text-align: center; font-weight: 600; }
+
+    .phone-frame {
+      background: #0a0f1d;
+      border: 2px solid rgba(56, 189, 248, 0.32);
+      border-radius: 26px;
+      padding: 10px;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+    }
+    .phone-frame img {
+      width: 100%;
+      border-radius: 18px;
+      display: block;
+      cursor: zoom-in;
+    }
+
+    /* Video Slot */
+    .video-slot {
+      background: var(--surface);
+      border: 1px dashed rgba(56, 189, 248, 0.5);
+      border-radius: 18px;
+      aspect-ratio: 16 / 9;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 32px;
+      color: var(--muted);
+    }
+    .video-slot strong { color: var(--accent); font-size: 20px; margin-bottom: 8px; }
+
+    /* Download cards */
+    .dl-size { font-size: 26px; font-weight: 800; color: var(--text); margin: 8px 0 4px; }
+    .dl-sub { font-size: 13px; color: var(--muted); margin-bottom: 14px; }
+
+    /* Lightbox */
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.9);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      padding: 24px;
+      cursor: zoom-out;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox img { max-width: 94vw; max-height: 90vh; border-radius: 12px; box-shadow: 0 24px 80px rgba(0,0,0,0.7); }
+
+    footer {
+      border-top: 1px solid rgba(148, 163, 184, 0.14);
+      padding: 40px 0 56px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 14px;
+    }
+    footer a { color: var(--accent); text-decoration: none; }
+
+    @media (max-width: 900px) {
+      .grid-2, .grid-3, .grid-4, .sim-box { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <nav>
+    <div class="container nav-inner">
+      <a class="brand" href="#">
+        <span class="brand-dot"></span>
+        <span>Status HUD · 나를 키우자</span>
+      </a>
+      <div class="nav-links">
+        <a href="#why">왜 만들었는가</a>
+        <a href="#stats">스탯 설계</a>
+        <a href="#screens">실제 화면</a>
+        <a href="#mobile">모바일 앱</a>
+        <a href="#demo-video">시연 영상</a>
+        <a href="#download">다운로드</a>
+      </div>
+    </div>
+  </nav>
+
+  <div class="container">
+    <!-- HERO -->
+    <header class="hero">
+      <div class="pill">ON-DEVICE CV AI · 자체 학습 yolo26n.onnx (9.4 MB) + MediaPipe</div>
+      <h1>켜두기만 하면 내 책상 건강을<br/><span>게임 스탯으로 관리</span>합니다</h1>
+      <p class="hero-sub">
+        <strong>Status HUD (나를 키우자)</strong>는 웹캠 영상을 외부 서버로 전송하지 않고,
+        로컬 PC에서 물 마시기·스트레칭·하품·졸음·자리비움을 자동 감지해
+        게임 스타일 HUD와 모바일 일일 리포트로 시각화하는 건강 관리 서비스입니다.
+      </p>
+      <div class="actions">
+        <a class="btn btn-primary" href="#download">무료 다운로드 (v1.0.1)</a>
+        <a class="btn btn-secondary" href="#demo-video">시연 영상 보기</a>
+        <a class="btn btn-secondary" href="https://github.com/ha00h/sao-hud-damagocci" target="_blank" rel="noopener">GitHub 저장소</a>
+        <a class="btn btn-secondary" href="https://app.notion.com/p/mrhy/CV-AI-4163854738fa80c9a13cd8b6782a03a6?source=copy_link" target="_blank" rel="noopener">작업일지 (Notion)</a>
+      </div>
+
+      <div class="hero-preview">
+        <img src="./assets/ui_hud_overlay_marked.jpg" alt="작업 화면 위 게임 스타일 HUD 오버레이" class="zoomable" />
+        <div class="hero-caption">문서 작업 중 화면을 가리지 않고 좌측 상단·상단 중앙에 떠 있는 게임 스타일 HUD 오버레이 (클릭 시 확대)</div>
+      </div>
+    </header>
+
+    <!-- WHY & SOLUTION -->
+    <section id="why">
+      <div class="sec-tag">01 · WHY WE BUILT THIS</div>
+      <h2>왜 만들었는가, 그리고 무엇을 해결했는가</h2>
+      <p class="sec-desc">
+        하루 8~12시간을 모니터 앞에서 보내는 개발자·학생·사무직의 건강 사각지대를
+        <strong>기록 피로 없는 온디바이스 비전 AI</strong>로 해결했습니다.
+      </p>
+      <div class="grid-3">
+        <div class="card danger">
+          <span class="badge red">문제 1 · 건강 방치</span>
+          <h3>집중하면 잊히는 수분과 스트레칭</h3>
+          <p>장시간 부동 착석과 수분 부족·피로 누적이 반복되지만, 몸이 망가지기 전까지 직관적으로 체감하기 어렵습니다.</p>
+        </div>
+        <div class="card danger">
+          <span class="badge red">문제 2 · 수동 기록 이탈</span>
+          <h3>버튼을 눌러야 하는 앱은 며칠 만에 종료</h3>
+          <p>매번 물 마신 횟수를 수동 입력하거나 단순 타이머 알림을 받는 방식은 업무 흐름을 끊어 금방 꺼버리게 됩니다.</p>
+        </div>
+        <div class="card danger">
+          <span class="badge red">문제 3 · 프라이버시 불안</span>
+          <h3>외부 서버로 나가는 웹캠 영상은 거부감</h3>
+          <p>카메라 기반 자동 감지는 편리하지만, 내 얼굴과 책상 영상이 클라우드로 전송된다면 상시 켜두기 어렵습니다.</p>
+        </div>
+      </div>
+
+      <div class="grid-4" style="margin-top: 20px;">
+        <div class="card ok">
+          <span class="badge green">해결 1</span>
+          <h3>12종 행동 자동 인식</h3>
+          <p>착석·기립·자리비움·물/음료·빼빼로·하품·졸음·목/팔/허리 스트레칭 자동 감지</p>
+        </div>
+        <div class="card accent">
+          <span class="badge">해결 2</span>
+          <h3>게임 스타일 HUD</h3>
+          <p>HP · SP · MP · Fatigue 4대 스탯과 일일 퀘스트·부재 복귀 모달로 즐거운 습관화</p>
+        </div>
+        <div class="card">
+          <span class="badge purple">해결 3</span>
+          <h3>100% 온디바이스</h3>
+          <p>자체 학습 <code>yolo26n.onnx</code>(9.4 MB) + MediaPipe가 로컬에서만 추론 후 영상 즉시 폐기</p>
+        </div>
+        <div class="card">
+          <span class="badge amber">해결 4</span>
+          <h3>0원 동기화 · 모바일</h3>
+          <p>Firestore에 일일 요약 1건만 동기화해 평생 0원으로 모바일 앱에서 기록 회고</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- STAT SYSTEM + INTERACTIVE SIMULATOR -->
+    <section id="stats">
+      <div class="sec-tag">02 · GAMIFIED STAT SYSTEM</div>
+      <h2>게임 스타일 스탯 설계: HP · SP · MP · Fatigue</h2>
+      <p class="sec-desc">
+        앉아 있는 시간이 길어지면 스탯이 서서히 소모되고, 실제 건강한 행동을 하면 즉시 회복됩니다.
+        아래 시뮬레이터에서 실제 앱(<code>event_effects.dart</code>)과 동일한 스탯 변화를 직접 체험해 보세요.
+      </p>
+
+      <div class="grid-4">
+        <div class="card ok">
+          <span class="badge green">HP · Hip Point</span>
+          <h3>착석·활동 에너지</h3>
+          <p>착석 시 <code>-1/6s</code> 감소. 음료(<code>+5</code>), 빼빼로(<code>+15</code>), 화장실(<code>+20</code>), 식사(<code>+100</code>)로 회복.</p>
+        </div>
+        <div class="card accent">
+          <span class="badge">SP · Soobun Point</span>
+          <h3>수분 포인트</h3>
+          <p>착석 시 <code>-1/12s</code> 감소. 물·코카콜라·펩시 음용 시 <code>+15</code> 즉시 회복.</p>
+        </div>
+        <div class="card">
+          <span class="badge purple">MP · Maintain Point</span>
+          <h3>자세·컨디션 유지</h3>
+          <p>착석(<code>-1/6s</code>)·졸음(<code>-5</code>) 시 저하. 일어서기(<code>+5</code>)·목/팔/허리 스트레칭으로 유지.</p>
+        </div>
+        <div class="card danger">
+          <span class="badge red">Fatigue · 피로도</span>
+          <h3>누적 피로 지표</h3>
+          <p>착석(<code>+1/6s</code>)·하품(<code>+5</code>)·회의(<code>+30</code>) 시 상승. 스트레칭·휴식으로 해소.</p>
+        </div>
+      </div>
+
+      <!-- INTERACTIVE SIMULATOR -->
+      <div class="sim-box">
+        <div>
+          <div class="hud-gauge">
+            <div class="hud-gauge-head"><span style="color:#86efac;">HP (Hip Point)</span><span id="val-hp">72 / 100</span></div>
+            <div class="gauge-track"><div id="bar-hp" class="gauge-fill" style="width:72%; background:linear-gradient(90deg,#22c55e,#4ade80);"></div></div>
+          </div>
+          <div class="hud-gauge">
+            <div class="hud-gauge-head"><span style="color:#38bdf8;">SP (Soobun Point)</span><span id="val-sp">58 / 100</span></div>
+            <div class="gauge-track"><div id="bar-sp" class="gauge-fill" style="width:58%; background:linear-gradient(90deg,#0284c7,#38bdf8);"></div></div>
+          </div>
+          <div class="hud-gauge">
+            <div class="hud-gauge-head"><span style="color:#d8b4fe;">MP (Maintain Point)</span><span id="val-mp">80 / 100</span></div>
+            <div class="gauge-track"><div id="bar-mp" class="gauge-fill" style="width:80%; background:linear-gradient(90deg,#9333ea,#c084fc);"></div></div>
+          </div>
+          <div class="hud-gauge" style="margin-bottom:0;">
+            <div class="hud-gauge-head"><span style="color:#fca5a5;">Fatigue (피로도)</span><span id="val-ft">24 / 100</span></div>
+            <div class="gauge-track"><div id="bar-ft" class="gauge-fill" style="width:24%; background:linear-gradient(90deg,#ef4444,#f87171);"></div></div>
+          </div>
+        </div>
+        <div>
+          <span class="badge">LIVE INTERACTIVE DEMO</span>
+          <h3 style="margin:10px 0 6px; font-size:20px;">행동 이벤트를 눌러보세요</h3>
+          <p style="font-size:14px; color:var(--muted);">실제 데스크톱 앱과 동일한 수치로 게이지가 실시간 반응합니다.</p>
+          <div class="sim-btns">
+            <button class="btn btn-secondary btn-sm" onclick="applyEvent('물 / 코카콜라 마시기', 5, 15, 0, 0)">💧 음료 마시기 (+15 SP)</button>
+            <button class="btn btn-secondary btn-sm" onclick="applyEvent('허리 스트레칭', 0, 0, 5, -5)">🧘 허리 스트레칭 (+5 MP, -5 피로)</button>
+            <button class="btn btn-secondary btn-sm" onclick="applyEvent('빼빼로 먹기 (브랜드 상품)', 15, 0, 0, 0)">🍫 빼빼로 (+15 HP)</button>
+            <button class="btn btn-secondary btn-sm" onclick="applyEvent('하품 감지', 0, -2, 0, 5)">🥱 하품 (+5 피로)</button>
+            <button class="btn btn-secondary btn-sm" onclick="applyEvent('식사 후 복귀', 100, 100, 100, 20)">🍱 식사 복귀 (전체 회복)</button>
+            <button class="btn btn-secondary btn-sm" onclick="resetStats()">↺ 초기화</button>
+          </div>
+          <div id="sim-log" class="sim-log">▶ 대기 중: 버튼을 눌러 스탯 반응을 확인해 보세요.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- LIVE DESKTOP SCREENS -->
+    <section id="screens">
+      <div class="sec-tag">03 · LIVE DESKTOP INTERFACE</div>
+      <h2>실제 구동 화면: 로그인부터 실시간 브랜드 상품 인식까지</h2>
+      <p class="sec-desc">
+        작업 화면을 방해하지 않는 상시 오버레이 HUD, 부재 복귀 모달, 그리고 자체 학습한
+        <code>yolo26n.onnx</code>의 실시간 코카콜라·타겟 검출 화면입니다. (이미지를 클릭하면 크게 볼 수 있습니다.)
+      </p>
+      <div class="grid-3">
+        <div class="shot-card">
+          <img src="./assets/ui_login.jpg" alt="로그인 모달" class="zoomable" />
+          <div class="shot-cap">① 게임 스타일 로그인 모달 (Welcome)</div>
+        </div>
+        <div class="shot-card">
+          <img src="./assets/ui_link_start.jpg" alt="LINK START 진입 이펙트" class="zoomable" />
+          <div class="shot-cap">② LINK START 진입 이펙트</div>
+        </div>
+        <div class="shot-card">
+          <img src="./assets/ui_away_modal.jpg" alt="부재 복귀 사유 모달" class="zoomable" />
+          <div class="shot-cap">③ 부재 복귀 사유 선택 모달 (4종)</div>
+        </div>
+      </div>
+      <div class="grid-2" style="margin-top: 18px;">
+        <div class="shot-card">
+          <img src="./assets/ui_hud_full.jpg" alt="HUD 메뉴 및 실시간 로그" class="zoomable" />
+          <div class="shot-cap">④ HUD 메뉴 · 일일 퀘스트 · 실시간 감지 로그 동시 구동</div>
+        </div>
+        <div class="shot-card">
+          <img src="./assets/ui_debug_cocacola.jpg" alt="실시간 코카콜라 검출 디버그" class="zoomable" />
+          <div class="shot-cap">⑤ 자체 학습 yolo26n.onnx 실시간 TARGET + cocacola + cup@mouth 검출 (21.3 FPS)</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- MOBILE COMPANION -->
+    <section id="mobile">
+      <div class="sec-tag">04 · MOBILE COMPANION APP</div>
+      <h2>모바일 리포트 앱: 퇴근길에도 확인하는 나의 하루</h2>
+      <p class="sec-desc">
+        데스크톱이 Firestore에 올린 하루 요약 1건을 모바일 앱(Android · iOS)에서
+        <strong>일일 보기 · 월별 캘린더 · 퀘스트 달성률</strong> 3개 탭으로 깔끔하게 확인합니다.
+      </p>
+      <div class="grid-3" style="gap: 28px;">
+        <div>
+          <div class="phone-frame"><img src="./assets/mobile_daily.jpg" alt="모바일 일일 보기" class="zoomable" /></div>
+          <p class="shot-cap" style="margin-top: 12px;">① 일일 보기 — 세션 · HP/SP/MP/피로도 · 주요 활동 TOP</p>
+        </div>
+        <div>
+          <div class="phone-frame"><img src="./assets/mobile_calendar.jpg" alt="모바일 캘린더" class="zoomable" /></div>
+          <p class="shot-cap" style="margin-top: 12px;">② 캘린더 — 월별 출석 · 누적 접속 · 퀘스트 올클리어</p>
+        </div>
+        <div>
+          <div class="phone-frame"><img src="./assets/mobile_quest.jpg" alt="모바일 퀘스트" class="zoomable" /></div>
+          <p class="shot-cap" style="margin-top: 12px;">③ 퀘스트 — 일어서기 · 스트레칭 · 물 마시기 달성 현황</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- DEMO VIDEO -->
+    <section id="demo-video">
+      <div class="sec-tag">05 · DEMO VIDEO</div>
+      <h2>시연 영상</h2>
+      <p class="sec-desc">
+        로그인 · LINK START → 일어서기/앉기 자세 감지 → Soft Away &amp; 부재 복귀 모달 → 물·펩시·코카콜라 연속 인식 → 팔·허리·목 스트레칭 → 모바일 리포트 앱까지 전체 실제 동작 영상입니다.
+      </p>
+      <div class="hero-preview" style="margin-top: 0;">
+        <video controls playsinline preload="metadata" poster="./assets/ui_hud_overlay_marked.jpg" style="width:100%; border-radius:12px; display:block; background:#000;">
+          <source src="./assets/Status_HUD_Demo.mp4" type="video/mp4" />
+          브라우저가 HTML5 비디오를 지원하지 않습니다. <a href="./assets/Status_HUD_Demo.mp4" download>영상 직접 다운로드</a>
+        </video>
+        <div class="hero-caption">Status HUD (나를 키우자) 전체 시연 영상 (1920×1080 · 2분 20초)</div>
+      </div>
+    </section>
+
+    <!-- DOWNLOAD (2-GROUP LAYOUT) -->
+    <section id="download">
+      <div class="sec-tag">06 · DOWNLOAD (v1.0.1)</div>
+      <h2>데스크톱 · 모바일 멀티 플랫폼 무료 다운로드</h2>
+      <p class="sec-desc">
+        초기 기획한 <strong>데스크톱(macOS · Windows) + 모바일(Android · iOS) 4개 플랫폼</strong>을
+        모두 실제 설치 가능한 릴리스 패키지(<code>v1.0.1</code>)로 제공합니다.
+      </p>
+      <div class="grid-2">
+        <!-- DESKTOP FULL PACKAGE -->
+        <div class="card accent">
+          <span class="badge">DESKTOP FULL PACKAGE</span>
+          <h3 style="font-size:22px; margin-top:10px;">데스크톱 풀 패키지</h3>
+          <p style="margin-bottom:18px;">Flutter 게임 스타일 HUD + Python 비전 백엔드(자체 학습 <code>yolo26n.onnx</code> · MediaPipe) 통합 번들</p>
+          <div class="grid-2" style="gap:14px;">
+            <div class="card" style="padding:16px;">
+              <span class="badge">macOS</span>
+              <div class="dl-size">v1.0.1</div>
+              <div class="dl-sub">Status-HUD-macOS-full.tar.gz</div>
+              <a class="btn btn-primary btn-sm" style="width:100%;" href="https://github.com/ha00h/sao-hud-damagocci/releases/download/v1.0.1/Status-HUD-macOS-full.tar.gz">macOS 다운로드</a>
+            </div>
+            <div class="card" style="padding:16px;">
+              <span class="badge">Windows</span>
+              <div class="dl-size">v1.0.1</div>
+              <div class="dl-sub">saohud_desktop_windows_full.tar.gz</div>
+              <a class="btn btn-primary btn-sm" style="width:100%;" href="https://github.com/ha00h/sao-hud-damagocci/releases/download/v1.0.1/saohud_desktop_windows_full.tar.gz">Windows 다운로드</a>
+            </div>
+          </div>
+        </div>
+
+        <!-- MOBILE REPORT APP -->
+        <div class="card ok">
+          <span class="badge green">MOBILE REPORT APP</span>
+          <h3 style="font-size:22px; color:#86efac; margin-top:10px;">모바일 리포트 앱</h3>
+          <p style="margin-bottom:18px;">Firestore 일일 요약 · 월별 캘린더 · 일일 퀘스트 조회 전용(Read-Only) 모바일 앱</p>
+          <div class="grid-2" style="gap:14px;">
+            <div class="card" style="padding:16px;">
+              <span class="badge green">Android</span>
+              <div class="dl-size" style="color:#86efac;">v1.0.1</div>
+              <div class="dl-sub">app-release.apk</div>
+              <a class="btn btn-secondary btn-sm" style="width:100%; border-color:rgba(52,211,153,0.45);" href="https://github.com/ha00h/sao-hud-damagocci/releases/download/v1.0.1/app-release.apk">Android APK 다운로드</a>
+            </div>
+            <div class="card" style="padding:16px;">
+              <span class="badge purple">iOS</span>
+              <div class="dl-size" style="color:#d8b4fe;">v1.0.1</div>
+              <div class="dl-sub">saohud_mobile.ipa</div>
+              <a class="btn btn-secondary btn-sm" style="width:100%; border-color:rgba(192,132,252,0.45);" href="https://github.com/ha00h/sao-hud-damagocci/releases/download/v1.0.1/saohud_mobile.ipa">iOS IPA 다운로드</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <p style="margin-bottom: 8px;">
+        <strong>Status HUD (나를 키우자)</strong> — 자체 학습 <code>yolo26n.onnx</code> + MediaPipe 온디바이스 비전 AI 건강 관리 시스템
+      </p>
+      <p>
+        <a href="https://github.com/ha00h/sao-hud-damagocci" target="_blank" rel="noopener">GitHub 저장소</a> ·
+        <a href="https://github.com/ha00h/sao-hud-damagocci/releases/tag/v1.0.1" target="_blank" rel="noopener">Releases v1.0.1</a> ·
+        <a href="https://app.notion.com/p/mrhy/CV-AI-4163854738fa80c9a13cd8b6782a03a6?source=copy_link" target="_blank" rel="noopener">Notion 작업일지</a>
+      </p>
+    </footer>
+  </div>
+
+  <!-- Lightbox Modal -->
+  <div id="lightbox" class="lightbox" onclick="this.classList.remove('open')">
+    <img id="lightbox-img" src="" alt="확대 이미지" />
+  </div>
+
+  <script>
+    let stats = { hp: 72, sp: 58, mp: 80, ft: 24 };
+    const clamp = (v) => Math.max(0, Math.min(100, v));
+
+    function renderStats() {
+      for (const k of ['hp', 'sp', 'mp', 'ft']) {
+        document.getElementById('val-' + k).textContent = stats[k] + ' / 100';
+        document.getElementById('bar-' + k).style.width = stats[k] + '%';
+      }
+    }
+
+    function applyEvent(label, dhp, dsp, dmp, dft) {
+      stats.hp = clamp(stats.hp + dhp);
+      stats.sp = clamp(stats.sp + dsp);
+      stats.mp = clamp(stats.mp + dmp);
+      stats.ft = clamp(stats.ft + dft);
+      renderStats();
+      const parts = [];
+      if (dhp) parts.push(`HP ${dhp > 0 ? '+' : ''}${dhp}`);
+      if (dsp) parts.push(`SP ${dsp > 0 ? '+' : ''}${dsp}`);
+      if (dmp) parts.push(`MP ${dmp > 0 ? '+' : ''}${dmp}`);
+      if (dft) parts.push(`피로도 ${dft > 0 ? '+' : ''}${dft}`);
+      document.getElementById('sim-log').textContent = `▶ [${label}] 반영 완료 (${parts.join(', ')})`;
+    }
+
+    function resetStats() {
+      stats = { hp: 72, sp: 58, mp: 80, ft: 24 };
+      renderStats();
+      document.getElementById('sim-log').textContent = '▶ 스탯이 초기 상태로 리셋되었습니다.';
+    }
+
+    document.querySelectorAll('.zoomable').forEach((img) => {
+      img.addEventListener('click', () => {
+        document.getElementById('lightbox-img').src = img.src;
+        document.getElementById('lightbox').classList.add('open');
+      });
+    });
+  </script>
+</body>
+</html>
