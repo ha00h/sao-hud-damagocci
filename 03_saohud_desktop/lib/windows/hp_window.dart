@@ -27,7 +27,6 @@ import 'package:saohud_desktop/services/sound_service.dart';
 import 'package:saohud_desktop/services/user_profile_service.dart';
 import 'package:saohud_desktop/widgets/away_pending_prompt.dart';
 import 'package:saohud_desktop/widgets/away_screen.dart';
-import 'package:saohud_desktop/widgets/debug_control_panel.dart';
 import 'package:saohud_desktop/widgets/hud_panels.dart';
 import 'package:saohud_desktop/widgets/link_start.dart';
 import 'package:saohud_desktop/widgets/login_card.dart';
@@ -49,7 +48,6 @@ class _HpWindowScreenState extends ConsumerState<HpWindowScreen> {
   static const _hudInset = Offset(20, 40);
   static const _menuGap = 8.0;
 
-  bool _showDebug = false;
   bool _menuCreated = false;
   WindowController? _menuWindow;
   bool _away = false;
@@ -119,15 +117,7 @@ class _HpWindowScreenState extends ConsumerState<HpWindowScreen> {
         await _openPanel(HudWindowKind.fromName(args!['kind'] as String?), offsetFromJson(args));
         return null;
       case 'closed':
-        final closed = HudWindowKind.fromName(args!['kind'] as String?);
-        // 심층안은 항상 유지: 닫아도 바로 다시 연다.
-        if (closed == HudWindowKind.deepEye) {
-          if (!_away && ref.read(sessionProvider) != null) {
-            unawaited(_openPanel(HudWindowKind.deepEye, null));
-          }
-          return null;
-        }
-        _openPanels.remove(closed);
+        _openPanels.remove(HudWindowKind.fromName(args!['kind'] as String?));
         return null;
       case 'perform':
         ref.read(hudControllerProvider).perform(args!['id'] as String);
@@ -395,12 +385,6 @@ class _HpWindowScreenState extends ConsumerState<HpWindowScreen> {
               hiddenAtLaunch: true,
             ),
           );
-          // 심층안은 로그인 후 HUD와 함께 항상 연다.
-          final frame = await HudScreens.currentScreenFrame();
-          unawaited(_openPanel(
-            HudWindowKind.deepEye,
-            Offset(frame.right - 440, frame.top + 80),
-          ));
         }
     }
   }
@@ -529,10 +513,7 @@ class _HpWindowScreenState extends ConsumerState<HpWindowScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           HudDragArea(
-            child: SaoHpBar(
-              username: userId,
-              onDoubleTap: () => setState(() => _showDebug = !_showDebug),
-            ),
+            child: SaoHpBar(username: userId),
           ),
           if (offer != null)
             MarketOrderPrompt(
@@ -542,11 +523,6 @@ class _HpWindowScreenState extends ConsumerState<HpWindowScreen> {
                 setState(() => _orderOffer = null);
               },
               onCancel: () => setState(() => _orderOffer = null),
-            ),
-          if (_showDebug)
-            const Padding(
-              padding: EdgeInsets.only(top: 8),
-              child: SizedBox(width: 560, child: DebugControlPanel()),
             ),
         ],
       );
